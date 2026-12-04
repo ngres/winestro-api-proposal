@@ -1,0 +1,3840 @@
+openapi: 3.1.0
+info:
+  title: WINESTRO REST API (proposal)
+  version: 1.0.0-draft.1
+  summary: RESTful JSON API for WINESTRO.Cloud — customers, orders, documents, shipments and products.
+  description: |
+    **Status: draft proposal.** This API is intended to replace / complement the legacy
+    XML API (`wbo-API.php`, v24.0) and to expose functionality that today is only available
+    in the web application (`program.php`).
+
+    ## Conventions
+    * JSON only (`application/json`), UTF-8, no HTML entities or URL-encoding inside values.
+    * Attribute names are English `snake_case`. Every attribute that has a counterpart in the
+      legacy system carries an `x-legacy` annotation:
+      * `xml` – name in the XML API v24.0 (request parameter or response element)
+      * `web` – form field name in the web application (`program.php`)
+      * `values` – mapping of new enum values to legacy codes
+    * Dates are ISO 8601 (`2026-12-04`), timestamps RFC 3339 with offset (`2026-12-04T15:19:00+01:00`).
+    * Countries are ISO 3166-1 alpha-2, currencies ISO 4217, languages BCP 47.
+    * Monetary amounts are decimal strings (`"12.50"`) to avoid floating point issues; currency is
+      always EUR unless stated otherwise (`currency` field on orders/documents).
+    * Enumerations are strings, never magic integers.
+    * Collections are paginated with an opaque `cursor` (see `PageMeta`).
+    * Partial updates use `PATCH` with JSON Merge Patch (RFC 7396, `application/merge-patch+json`).
+    * Optimistic concurrency: every single resource returns an `ETag`; `PATCH`/`PUT`/`DELETE`
+      accept `If-Match`. This replaces the web-app's edit locks ("Eintrag wird bereits bearbeitet").
+    * `POST` requests accept an `Idempotency-Key` header so retries never create duplicate orders,
+      documents or shipping labels.
+    * Errors use RFC 9457 Problem Details (`application/problem+json`).
+  contact:
+    name: Weingut Gres
+  license:
+    name: Proprietary
+servers:
+  - url: https://api.winestro.cloud/v1
+    description: Production (proposed host)
+  - url: https://sandbox.api.winestro.cloud/v1
+    description: Sandbox tenant with test data (proposed)
+
+security:
+  - apiKey: []
+  - oauth2: []
+
+tags:
+  - name: Customers
+    description: Customer master data (Kunden / Adressen), contacts, delivery addresses and activity log.
+  - name: Customer groups
+    description: Kundengruppen.
+  - name: Orders
+    description: Orders (Aufträge) incl. web shop orders, line items and customer matching.
+  - name: Payments
+    description: Incoming payments (Zahlungseingang).
+  - name: Documents
+    description: Business documents (Belege) — quote, order confirmation, delivery note, invoice, cancellation, credit note, dunning — and their PDFs.
+  - name: Shipments
+    description: Shipping labels (Paketmarken) and tracking.
+  - name: Products
+    description: Articles / wines (Artikel / Weine), prices and stock.
+  - name: Catalog
+    description: Reference data — product groups, merchandise groups, price lists, warehouses, vouchers.
+  - name: Reference data
+    description: Payment methods, shipping methods, employees, shop settings.
+  - name: Newsletter
+    description: Double opt-in.
+
+paths:
+  # ---------------------------------------------------------------- Customers
+  /customers:
+    get:
+      tags: [Customers]
+      operationId: listCustomers
+      summary: List and search customers
+      description: |
+        Replaces `getKundenGruppe` (which requires a group). Without filters all customers of the tenant are returned.
+      x-legacy:
+        xml: getKundenGruppe / getAdr
+        web: program.php?p=50100 (Kundenliste)
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - name: group_id
+          in: query
+          description: Only customers in this customer group.
+          schema: { type: integer }
+          x-legacy: { xml: id_grp }
+        - name: number
+          in: query
+          description: Exact customer number.
+          schema: { type: string }
+        - name: email
+          in: query
+          description: Exact (case-insensitive) e-mail match on the customer or one of its contacts.
+          schema: { type: string, format: email }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/CustomerStatus' }
+        - $ref: '#/components/parameters/UpdatedSince'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Page of customers.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Customer' }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Customers]
+      operationId: createCustomer
+      summary: Create a customer
+      x-legacy:
+        web: program.php?p=50105 (Neuer Kunde)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CustomerCreate' }
+      responses:
+        '201':
+          description: Created.
+          headers:
+            Location: { $ref: '#/components/headers/Location' }
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+        '409':
+          description: A customer with this number already exists, or a probable duplicate was found (see `duplicates`).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /customers/{customer_id}:
+    parameters:
+      - $ref: '#/components/parameters/CustomerId'
+    get:
+      tags: [Customers]
+      operationId: getCustomer
+      summary: Get a customer
+      x-legacy:
+        web: program.php?p=50104&id_kunden={customer_id}
+      responses:
+        '200':
+          description: The customer.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Customers]
+      operationId: updateCustomer
+      summary: Update a customer (incl. notes, groups, consents)
+      description: |
+        JSON Merge Patch. Only supplied attributes are changed; `null` clears a value.
+        Archiving ("Karteileiche") is done by setting `status` to `archived`.
+      x-legacy:
+        web: program.php?p=50105&id_kunden={customer_id}&action=edit
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema: { $ref: '#/components/schemas/Customer' }
+            example:
+              notes:
+                special: Prefers delivery on Fridays.
+              group_ids: [44, 48]
+              consents:
+                email: { granted: true, note: Double opt-in 2026-12-01 }
+      responses:
+        '200':
+          description: Updated customer.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /customers/{customer_id}/contacts:
+    parameters:
+      - $ref: '#/components/parameters/CustomerId'
+    get:
+      tags: [Customers]
+      operationId: listCustomerContacts
+      summary: List contact persons (Ansprechpartner)
+      responses:
+        '200':
+          description: Contacts.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Contact' }
+    post:
+      tags: [Customers]
+      operationId: createCustomerContact
+      summary: Add a contact person
+      x-legacy:
+        web: kunden.info.ansprechpartner.shadow.php
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Contact' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Contact' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /customers/{customer_id}/contacts/{contact_id}:
+    parameters:
+      - $ref: '#/components/parameters/CustomerId'
+      - name: contact_id
+        in: path
+        required: true
+        schema: { type: integer }
+    get:
+      tags: [Customers]
+      operationId: getCustomerContact
+      summary: Get a contact person
+      responses:
+        '200':
+          description: Contact.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Contact' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Customers]
+      operationId: updateCustomerContact
+      summary: Update a contact person
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema: { $ref: '#/components/schemas/Contact' }
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Contact' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+    delete:
+      tags: [Customers]
+      operationId: deleteCustomerContact
+      summary: Delete a contact person
+      responses:
+        '204': { description: Deleted. }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /customers/{customer_id}/addresses:
+    parameters:
+      - $ref: '#/components/parameters/CustomerId'
+    get:
+      tags: [Customers]
+      operationId: listCustomerAddresses
+      summary: List delivery addresses (Lieferadressen)
+      responses:
+        '200':
+          description: Delivery addresses.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/DeliveryAddress' }
+    post:
+      tags: [Customers]
+      operationId: createCustomerAddress
+      summary: Add a delivery address
+      x-legacy:
+        web: kunden.edit.liefer.shadow.php?action=new
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeliveryAddress' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeliveryAddress' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /customers/{customer_id}/addresses/{address_id}:
+    parameters:
+      - $ref: '#/components/parameters/CustomerId'
+      - name: address_id
+        in: path
+        required: true
+        schema: { type: integer }
+    get:
+      tags: [Customers]
+      operationId: getCustomerAddress
+      summary: Get a delivery address
+      responses:
+        '200':
+          description: Delivery address.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeliveryAddress' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Customers]
+      operationId: updateCustomerAddress
+      summary: Update a delivery address
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema: { $ref: '#/components/schemas/DeliveryAddress' }
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeliveryAddress' }
+    delete:
+      tags: [Customers]
+      operationId: deleteCustomerAddress
+      summary: Delete a delivery address
+      responses:
+        '204': { description: Deleted. }
+
+  /customers/{customer_id}/activities:
+    parameters:
+      - $ref: '#/components/parameters/CustomerId'
+    get:
+      tags: [Customers]
+      operationId: listCustomerActivities
+      summary: List activity log entries (Kundenkontakte / Gesprächsnotizen)
+      parameters:
+        - name: channel
+          in: query
+          schema: { $ref: '#/components/schemas/ActivityChannel' }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Activities, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Activity' }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+    post:
+      tags: [Customers]
+      operationId: createCustomerActivity
+      summary: Log a call, e-mail, meeting or note
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Activity' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Activity' }
+
+  /customer-groups:
+    get:
+      tags: [Customer groups]
+      operationId: listCustomerGroups
+      summary: List customer groups
+      x-legacy: { xml: getAdrGrp }
+      responses:
+        '200':
+          description: Customer groups.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/CustomerGroup' }
+
+  # ------------------------------------------------------------------ Orders
+  /orders:
+    get:
+      tags: [Orders]
+      operationId: listOrders
+      summary: List and search orders
+      x-legacy:
+        web: program.php?p=50500 (Auftragsliste)
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - name: q_field
+          in: query
+          description: Restrict the full-text search `q` to one field.
+          schema:
+            type: string
+            enum: [all, order_number, invoice_number, credit_note_number, quote_number, customer_number, customer_name, customer_email, billing_address, shipping_address, total]
+          x-legacy:
+            web: auftrags_suche_einschr
+            values: { all: 0, customer_number: 2, order_number: 3, invoice_number: 4, credit_note_number: 5, quote_number: 27, total: 6, billing_address: 18, shipping_address: 10, customer_name: 12, customer_email: 13 }
+        - name: customer_id
+          in: query
+          schema: { type: integer }
+        - name: status
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/OrderStatus' }
+          x-legacy: { web: status }
+        - name: payment_status
+          in: query
+          schema: { $ref: '#/components/schemas/PaymentStatus' }
+        - name: overdue
+          in: query
+          description: Only orders whose invoice due date has passed.
+          schema: { type: boolean }
+          x-legacy: { web: status=faellig }
+        - name: channel
+          in: query
+          schema: { $ref: '#/components/schemas/OrderChannel' }
+          x-legacy: { web: auftrags_view }
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/OrderType' }
+          x-legacy: { web: auftrags_view }
+        - name: customer_match_status
+          in: query
+          description: e.g. `pending` to fetch web shop orders that still need to be matched to a CRM customer.
+          schema: { $ref: '#/components/schemas/CustomerMatchStatus' }
+        - name: has_document
+          in: query
+          description: Only orders that have (`invoice`) or do not have (`!invoice`) a document of this type. Comma-separated.
+          schema: { type: string, examples: ['invoice,!delivery_note'] }
+          x-legacy: { web: belegstatus }
+        - name: loading_list_id
+          in: query
+          schema: { type: integer }
+          x-legacy: { web: id_ladeliste }
+        - name: shipping_method_id
+          in: query
+          schema: { type: integer }
+        - name: date_field
+          in: query
+          description: Which date `from`/`to` apply to.
+          schema:
+            type: string
+            enum: [order_date, invoice_date, delivery_date, credit_note_date, dunning_1_date, dunning_2_date, dunning_3_date]
+            default: order_date
+          x-legacy:
+            web: datum_feld
+            values: { order_date: auftrag, invoice_date: rechnung, delivery_date: liefer, credit_note_date: gutschrift, dunning_1_date: mahnung1, dunning_2_date: mahnung2, dunning_3_date: mahnung3 }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+          x-legacy: { web: startdat }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+          x-legacy: { web: enddat }
+        - name: external_id
+          in: query
+          description: Order id of the external shop system (e.g. WooCommerce).
+          schema: { type: string }
+          x-legacy: { xml: woo_id }
+        - $ref: '#/components/parameters/UpdatedSince'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Page of orders (line items omitted; use `?include=items` to embed them).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Order' }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+    post:
+      tags: [Orders]
+      operationId: createOrder
+      summary: Create an order
+      description: |
+        Creates a regular order (Auftrag). Unlike legacy `newOrder`, the customer can be
+        referenced directly (`customer_id`) or matched/created by the server
+        (`customer_match`), so the order does not need manual matching in the web app.
+
+        * `customer_id` given → order is attached to this customer (`customer_match.status = matched`).
+        * `customer` given, `customer_match.strategy = email` → server looks up the customer by e-mail;
+          if found the order is attached, otherwise depending on `create_if_missing` a new customer is
+          created or the order stays `pending` (legacy behaviour).
+      x-legacy:
+        xml: newOrder
+        web: program.php?p=50502 (Neuer Auftrag)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderCreate' }
+      responses:
+        '201':
+          description: Created.
+          headers:
+            Location: { $ref: '#/components/headers/Location' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '409':
+          description: Insufficient stock (if stock checking is enabled), or an order with the same `external_reference.id` exists.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /orders/{order_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      tags: [Orders]
+      operationId: getOrder
+      summary: Get an order (incl. items, totals, documents, payments, shipments)
+      x-legacy:
+        xml: getAuftragStatus
+        web: program.php?p=50501&id_auftrag={order_id}
+      responses:
+        '200':
+          description: The order.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Orders]
+      operationId: updateOrder
+      summary: Update order header data (status, note, shipping method, addresses …)
+      description: |
+        Status transitions replace `setAuftragStatus` (auftrag_status_art = 0).
+        Changes to a locked order (`locked = true`, e.g. after the invoice was issued) are rejected
+        with `409 order-locked` except for `status`, `note`, `loading_list_id` and `tracking_url`.
+      x-legacy:
+        xml: setAuftragStatus
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema: { $ref: '#/components/schemas/Order' }
+            example: { status: completed, note: Shipped with DPD on Friday }
+      responses:
+        '200':
+          description: Updated.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '409': { $ref: '#/components/responses/OrderLocked' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+    delete:
+      tags: [Orders]
+      operationId: deleteOrder
+      summary: Delete an order without documents
+      description: Orders with issued invoices cannot be deleted — issue a cancellation document instead.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '204': { description: Deleted. }
+        '409': { $ref: '#/components/responses/OrderLocked' }
+
+  /orders/{order_id}/items:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      tags: [Orders]
+      operationId: listOrderItems
+      summary: List line items
+      responses:
+        '200':
+          description: Line items.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/OrderItem' }
+    post:
+      tags: [Orders]
+      operationId: addOrderItem
+      summary: Add a line item
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrderItem' }
+      responses:
+        '201':
+          description: Created. Returns the full, re-calculated order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '409': { $ref: '#/components/responses/OrderLocked' }
+
+  /orders/{order_id}/items/{item_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - name: item_id
+        in: path
+        required: true
+        schema: { type: integer }
+        x-legacy: { web: id_auftrag_zuord }
+    patch:
+      tags: [Orders]
+      operationId: updateOrderItem
+      summary: Change quantity, price, discount or position of a line item
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema: { $ref: '#/components/schemas/OrderItem' }
+      responses:
+        '200':
+          description: Updated. Returns the full, re-calculated order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '409': { $ref: '#/components/responses/OrderLocked' }
+    delete:
+      tags: [Orders]
+      operationId: deleteOrderItem
+      summary: Remove a line item
+      x-legacy:
+        web: auftrag_aktion(action=kill)
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Removed. Returns the full, re-calculated order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '409': { $ref: '#/components/responses/OrderLocked' }
+
+  /orders/{order_id}/assign-customer:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      tags: [Orders]
+      operationId: assignOrderCustomer
+      summary: Assign the order to a customer (match a web shop order)
+      description: |
+        Resolves `customer_match.status = pending|differs`. Either assign an existing customer
+        (optionally updating its master data with the data submitted with the order),
+        or create a new customer from the order data.
+      x-legacy:
+        web: "Kunde wechseln (p=50530) / Neuer Kunde für A. (p=50105&notice=auftrag) / Web-Kundendaten übernehmen (action=webuebernahme)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  title: Existing customer
+                  required: [customer_id]
+                  properties:
+                    customer_id: { type: integer }
+                    apply_order_data:
+                      description: Which parts of the submitted (web) customer data overwrite the customer's master data.
+                      type: array
+                      items:
+                        type: string
+                        enum: [billing_address, shipping_address, email]
+                      x-legacy:
+                        web: webuebernahme&teil=
+                        values: { billing_address: adr, shipping_address: ladr, email: email }
+                - type: object
+                  title: New customer
+                  required: [create_customer]
+                  properties:
+                    create_customer:
+                      const: true
+                    customer:
+                      $ref: '#/components/schemas/CustomerCreate'
+                      description: Optional overrides; defaults to the data submitted with the order.
+      responses:
+        '200':
+          description: Order with updated `customer_id` / `customer_match`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+
+  /orders/{order_id}/withdrawal:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    put:
+      tags: [Orders]
+      operationId: setOrderWithdrawal
+      summary: Record or revoke a withdrawal (Widerruf, EU 2023/2673)
+      x-legacy:
+        xml: setAuftragStatus (auftrag_status_art = 1)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Withdrawal' }
+      responses:
+        '200':
+          description: Order with updated withdrawal.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '422':
+          description: |
+            `send_confirmation` requested but no e-mail address is on file
+            (legacy: HTTP 409 with status change still saved).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /orders/{order_id}/copy:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      tags: [Orders]
+      operationId: copyOrder
+      summary: Copy an order (e.g. re-order)
+      x-legacy: { web: program.php?p=50505 }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                customer_id:
+                  type: integer
+                  description: Defaults to the customer of the source order.
+      responses:
+        '201':
+          description: New order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+
+  # ----------------------------------------------------------------- Payments
+  /orders/{order_id}/payments:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      tags: [Payments]
+      operationId: listOrderPayments
+      summary: List payments of an order
+      responses:
+        '200':
+          description: Payments.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Payment' }
+    post:
+      tags: [Payments]
+      operationId: createOrderPayment
+      summary: Record an incoming (partial) payment
+      x-legacy:
+        web: auftrag.zahlung.shadow.php
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Payment' }
+      responses:
+        '201':
+          description: Created; `payment_status` of the order is updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+
+  /orders/{order_id}/payments/{payment_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+      - name: payment_id
+        in: path
+        required: true
+        schema: { type: integer }
+    delete:
+      tags: [Payments]
+      operationId: deleteOrderPayment
+      summary: Remove a recorded payment
+      responses:
+        '204': { description: Deleted. }
+
+  # ---------------------------------------------------------------- Documents
+  /orders/{order_id}/documents:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      tags: [Documents]
+      operationId: listOrderDocuments
+      summary: List documents of an order
+      responses:
+        '200':
+          description: Documents.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Document' }
+    post:
+      tags: [Documents]
+      operationId: createOrderDocument
+      summary: Issue a document (invoice, delivery note, …)
+      description: |
+        Issues a document for the order, assigns the next number of the respective number range
+        and renders the PDF. Issuing an `invoice` locks the order. A `cancellation` cancels the
+        latest invoice. Optionally e-mails the document right away.
+      x-legacy:
+        web: "Druck tab / Druckmanager (p=50511), latex.rechnung.generate.php, latex.storno.generate.php"
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DocumentCreate' }
+            example:
+              type: invoice
+              send_email: { to: [kunde@example.org] }
+      responses:
+        '201':
+          description: Document issued.
+          headers:
+            Location: { $ref: '#/components/headers/Location' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Document' }
+        '409':
+          description: Document cannot be issued in the current state (e.g. cancellation without invoice, order empty).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /documents:
+    get:
+      tags: [Documents]
+      operationId: listDocuments
+      summary: List documents across orders
+      parameters:
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/DocumentType' }
+        - name: number
+          in: query
+          schema: { type: string }
+        - name: customer_id
+          in: query
+          schema: { type: integer }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of documents.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Document' }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+
+  /documents/{document_id}:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [Documents]
+      operationId: getDocument
+      summary: Get document metadata
+      responses:
+        '200':
+          description: Document.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Document' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /documents/{document_id}/pdf:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [Documents]
+      operationId: getDocumentPdf
+      summary: Download the document PDF
+      description: Issued documents are immutable (GoBD); the PDF is always the archived original.
+      responses:
+        '200':
+          description: PDF file.
+          headers:
+            Content-Disposition:
+              schema: { type: string, examples: ['attachment; filename="Rechnung-2203893.pdf"'] }
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /documents/{document_id}/send:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    post:
+      tags: [Documents]
+      operationId: sendDocument
+      summary: E-mail a document to the customer
+      x-legacy:
+        web: program.php?p=50601&action=cert_re&re_id_bel={document_id}
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DocumentEmail' }
+      responses:
+        '202':
+          description: E-mail queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Document' }
+
+  # ---------------------------------------------------------------- Shipments
+  /orders/{order_id}/shipments:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      tags: [Shipments]
+      operationId: listOrderShipments
+      summary: List shipments (parcel labels) of an order
+      responses:
+        '200':
+          description: Shipments.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Shipment' }
+    post:
+      tags: [Shipments]
+      operationId: createOrderShipment
+      summary: Buy a shipping label or register an external tracking number
+      description: |
+        * `provider = shiparound` (default): buys a label through the integrated label service.
+          This is a **billable, binding purchase**: `confirm_purchase: true` is required.
+          Cancellation is only possible on the same day.
+        * `provider = external`: only stores carrier + tracking number of a label created elsewhere
+          (e.g. by a fulfilment partner), so it appears on the order and in tracking e-mails.
+      x-legacy:
+        web: auftrag.dokumente.paketmarken.php
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ShipmentCreate' }
+      responses:
+        '201':
+          description: Shipment created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Shipment' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '502':
+          description: The carrier / label service rejected the request.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /shipments:
+    get:
+      tags: [Shipments]
+      operationId: listShipments
+      summary: List shipments (Paketliste)
+      x-legacy: { web: program.php?p=50634 }
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/ShipmentStatus' }
+          x-legacy: { web: paketmarken_status }
+        - name: carrier
+          in: query
+          schema: { $ref: '#/components/schemas/Carrier' }
+          x-legacy: { web: paketmarken_carrier }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+          x-legacy: { web: paketmarken_von }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+          x-legacy: { web: paketmarken_bis }
+        - name: tracking_number
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of shipments.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Shipment' }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+
+  /shipments/{shipment_id}:
+    parameters:
+      - $ref: '#/components/parameters/ShipmentId'
+    get:
+      tags: [Shipments]
+      operationId: getShipment
+      summary: Get a shipment incl. tracking status
+      responses:
+        '200':
+          description: Shipment.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Shipment' }
+    delete:
+      tags: [Shipments]
+      operationId: cancelShipment
+      summary: Cancel a label (same day only)
+      responses:
+        '204': { description: Cancelled. }
+        '409':
+          description: Label can no longer be cancelled.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /shipments/{shipment_id}/label:
+    parameters:
+      - $ref: '#/components/parameters/ShipmentId'
+    get:
+      tags: [Shipments]
+      operationId: getShipmentLabel
+      summary: Download the shipping label
+      responses:
+        '200':
+          description: Label.
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+            image/png:
+              schema: { type: string, format: binary }
+
+  # ----------------------------------------------------------------- Products
+  /products:
+    get:
+      tags: [Products]
+      operationId: listProducts
+      summary: List and search products
+      description: |
+        Unlike legacy `getArtikel`, inactive products and products without a price in the
+        shop's price list are returned too (filter with `active` / `price_list_id`).
+      x-legacy:
+        xml: getArtikel / getWines / getArtikelDetail
+        web: program.php?p=50200
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - name: sku
+          in: query
+          description: Exact, case-sensitive SKU. No URL-encoding quirks — `6+2025` is sent as `6%2B2025` like any other query value.
+          schema: { type: string }
+          x-legacy: { xml: artikelnr }
+        - name: category_id
+          in: query
+          schema: { type: integer }
+          x-legacy: { xml: id_grp }
+        - name: merchandise_group_id
+          in: query
+          schema: { type: integer }
+        - name: price_list_id
+          in: query
+          description: Only products with a price in this price list. Defaults to the API key's shop price list when `channel=shop`.
+          schema: { type: integer }
+        - name: active
+          in: query
+          schema: { type: boolean }
+        - name: include
+          in: query
+          description: Expensive sub-resources to embed.
+          style: form
+          explode: false
+          schema:
+            type: array
+            items:
+              type: string
+              enum: [stock, group_stock, prices]
+          x-legacy:
+            xml: bestand=true / firmenverbund=true
+        - $ref: '#/components/parameters/UpdatedSince'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Page of products.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Product' }
+                  meta: { $ref: '#/components/schemas/PageMeta' }
+    post:
+      tags: [Products]
+      operationId: createProduct
+      summary: Create a product
+      x-legacy:
+        xml: addWein
+        web: program.php?p=50203&action=new
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProductCreate' }
+      responses:
+        '201':
+          description: Created.
+          headers:
+            Location: { $ref: '#/components/headers/Location' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '409':
+          description: SKU already in use.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /products/{product_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    get:
+      tags: [Products]
+      operationId: getProduct
+      summary: Get a product
+      responses:
+        '200':
+          description: Product.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Products]
+      operationId: updateProduct
+      summary: Update a product
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema: { $ref: '#/components/schemas/Product' }
+            example:
+              sold_out_until: '2027-03-01'
+              analysis: { residual_sugar_g_l: '6.8' }
+      responses:
+        '200':
+          description: Updated.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /products/{product_id}/prices:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    get:
+      tags: [Products]
+      operationId: listProductPrices
+      summary: Prices of a product in all price lists
+      responses:
+        '200':
+          description: Prices.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ProductPrice' }
+
+  /products/{product_id}/prices/{price_list_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+      - name: price_list_id
+        in: path
+        required: true
+        schema: { type: integer }
+    put:
+      tags: [Products]
+      operationId: setProductPrice
+      summary: Set the price of a product in a price list
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProductPrice' }
+      responses:
+        '200':
+          description: Price set.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProductPrice' }
+    delete:
+      tags: [Products]
+      operationId: deleteProductPrice
+      summary: Remove the product from a price list
+      responses:
+        '204': { description: Removed. }
+
+  /products/{product_id}/stock:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    get:
+      tags: [Products]
+      operationId: getProductStock
+      summary: Stock per warehouse
+      x-legacy: { xml: getBestand }
+      parameters:
+        - name: warehouse_id
+          in: query
+          schema: { type: integer }
+          x-legacy: { xml: lagernr }
+        - name: include_group
+          in: query
+          description: Include stock of linked tenants (Firmenverbund).
+          schema: { type: boolean, default: false }
+          x-legacy: { xml: firmenverbund }
+      responses:
+        '200':
+          description: Stock levels.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProductStock' }
+
+  /products/{product_id}/stock-movements:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    post:
+      tags: [Products]
+      operationId: createStockMovement
+      summary: Book a stock correction / transfer (Bestandsbuchung)
+      x-legacy: { web: program.php?p=50705&vorgang=1 }
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StockMovement' }
+      responses:
+        '201':
+          description: Booked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProductStock' }
+
+  # ------------------------------------------------------------------ Catalog
+  /product-categories:
+    get:
+      tags: [Catalog]
+      operationId: listProductCategories
+      summary: Product categories (Artikelgruppen)
+      x-legacy: { xml: getArtikelGruppen / getWineGroups, web: program.php?p=50401 }
+      responses:
+        '200':
+          description: Categories.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ProductCategory' }
+
+  /merchandise-groups:
+    get:
+      tags: [Catalog]
+      operationId: listMerchandiseGroups
+      summary: Merchandise groups (Warengruppen) incl. their category
+      x-legacy: { xml: getWarengruppen / getWarengruppenKategorien, web: program.php?p=50430 }
+      responses:
+        '200':
+          description: Merchandise groups.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/MerchandiseGroup' }
+
+  /price-lists:
+    get:
+      tags: [Catalog]
+      operationId: listPriceLists
+      summary: Price lists (Preiskategorien / Preisgruppen)
+      x-legacy: { web: program.php?p=50402 }
+      responses:
+        '200':
+          description: Price lists.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/PriceList' }
+
+  /warehouses:
+    get:
+      tags: [Catalog]
+      operationId: listWarehouses
+      summary: Warehouses (Lager)
+      responses:
+        '200':
+          description: Warehouses.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Warehouse' }
+
+  /vouchers:
+    get:
+      tags: [Catalog]
+      operationId: listVouchers
+      summary: Vouchers (Gutscheine)
+      x-legacy: { xml: getGutscheine }
+      parameters:
+        - name: valid_on
+          in: query
+          description: Only vouchers valid on this date (legacy behaviour = today).
+          schema: { type: string, format: date }
+        - name: code
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Vouchers.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Voucher' }
+
+  # ----------------------------------------------------------- Reference data
+  /payment-methods:
+    get:
+      tags: [Reference data]
+      operationId: listPaymentMethods
+      summary: Payment methods (Zahlungsarten)
+      responses:
+        '200':
+          description: Payment methods.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/PaymentMethod' }
+
+  /shipping-methods:
+    get:
+      tags: [Reference data]
+      operationId: listShippingMethods
+      summary: Shipping methods (Lieferarten)
+      responses:
+        '200':
+          description: Shipping methods.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ShippingMethod' }
+
+  /employees:
+    get:
+      tags: [Reference data]
+      operationId: listEmployees
+      summary: Employees (Mitarbeiter) — for activity logs
+      responses:
+        '200':
+          description: Employees.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Employee' }
+
+  /shop-settings:
+    get:
+      tags: [Reference data]
+      operationId: getShopSettings
+      summary: Shop settings of the API key's shop
+      description: |
+        Successor of `getEinstellungen`. **Secrets (passwords, PayPal/Sofort/SumUp credentials) are never returned.**
+      x-legacy: { xml: getEinstellungen }
+      responses:
+        '200':
+          description: Settings.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShopSettings' }
+
+  # --------------------------------------------------------------- Newsletter
+  /newsletter/double-opt-ins:
+    post:
+      tags: [Newsletter]
+      operationId: startDoubleOptIn
+      summary: Send a double opt-in e-mail
+      x-legacy: { xml: sendDoi }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email, x-legacy: { xml: email } }
+                salutation: { type: string, x-legacy: { xml: anrede } }
+                first_name: { type: string, x-legacy: { xml: vorname } }
+                last_name: { type: string, x-legacy: { xml: nachname } }
+      responses:
+        '202': { description: Opt-in e-mail queued. }
+
+webhooks:
+  order.created:
+    post:
+      summary: An order was created (incl. web shop / POS orders)
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEvent' }
+      responses:
+        '204': { description: Acknowledged. }
+  order.updated:
+    post:
+      summary: Order status, payment status, items or customer assignment changed
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEvent' }
+      responses:
+        '204': { description: Acknowledged. }
+  document.created:
+    post:
+      summary: A document (e.g. invoice) was issued
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEvent' }
+      responses:
+        '204': { description: Acknowledged. }
+  shipment.updated:
+    post:
+      summary: A tracking status changed
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEvent' }
+      responses:
+        '204': { description: Acknowledged. }
+  customer.updated:
+    post:
+      summary: Customer master data changed
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEvent' }
+      responses:
+        '204': { description: Acknowledged. }
+  product.updated:
+    post:
+      summary: Product data, price or stock changed
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookEvent' }
+      responses:
+        '204': { description: Acknowledged. }
+
+components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: |
+        Per-shop API key issued in the Developer-Center. Replaces the query parameters
+        `UID`, `apiUSER`, `apiCODE` and `apiShopID` (credentials must never be sent in the URL).
+    oauth2:
+      type: oauth2
+      description: For third-party integrations acting on behalf of a winery.
+      flows:
+        clientCredentials:
+          tokenUrl: https://api.winestro.cloud/oauth/token
+          scopes: &scopes
+            customers:read: Read customers
+            customers:write: Create/update customers
+            customers:read_sensitive: Read bank account data
+            orders:read: Read orders, payments, documents, shipments
+            orders:write: Create/update orders and payments
+            documents:write: Issue and send documents
+            shipments:write: Buy shipping labels
+            products:read: Read products, prices, stock
+            products:write: Create/update products, prices, stock
+        authorizationCode:
+          authorizationUrl: https://api.winestro.cloud/oauth/authorize
+          tokenUrl: https://api.winestro.cloud/oauth/token
+          scopes: *scopes
+
+  headers:
+    ETag:
+      description: Entity version, to be sent back in `If-Match`.
+      schema: { type: string }
+    Location:
+      description: URL of the created resource.
+      schema: { type: string, format: uri }
+
+  parameters:
+    CustomerId:
+      name: customer_id
+      in: path
+      required: true
+      schema: { type: integer }
+      x-legacy: { xml: adr_id, web: id_kunden }
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      schema: { type: integer }
+      x-legacy: { xml: auftragnummer, web: id_auftrag }
+    DocumentId:
+      name: document_id
+      in: path
+      required: true
+      schema: { type: integer }
+      x-legacy: { web: id_beleg }
+    ShipmentId:
+      name: shipment_id
+      in: path
+      required: true
+      schema: { type: integer }
+    ProductId:
+      name: product_id
+      in: path
+      required: true
+      description: Internal product id. Use `GET /products?sku=` to resolve a SKU.
+      schema: { type: integer }
+      x-legacy: { xml: id_weine, web: id_weine }
+    Q:
+      name: q
+      in: query
+      description: Full-text search.
+      schema: { type: string }
+      x-legacy: { xml: suchstring }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from `meta.next_cursor`.
+      schema: { type: string }
+    Sort:
+      name: sort
+      in: query
+      description: Comma-separated fields, `-` prefix for descending, e.g. `-order_date,id`.
+      schema: { type: string }
+    UpdatedSince:
+      name: updated_since
+      in: query
+      description: Only resources changed at/after this timestamp (for incremental sync).
+      schema: { type: string, format: date-time }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: ETag of the version being modified. Strongly recommended; required for documents of locked orders.
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Client-generated unique key (e.g. UUID). Repeated requests with the same key return the original response for 24 h.
+      schema: { type: string, maxLength: 255 }
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid credentials.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: Resource not found (legacy API returned `204 No Content`).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    PreconditionFailed:
+      description: The resource was changed by someone else (ETag mismatch). Re-read and retry.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    OrderLocked:
+      description: The order is locked (e.g. invoice issued, or `locked = true`).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ValidationError:
+      description: The request body is syntactically fine but semantically invalid.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+    # ------------------------------------------------------------- common
+    Problem:
+      type: object
+      description: RFC 9457 problem details. Replaces the legacy `<fehler><id/><text/></fehler>`.
+      x-legacy: { xml: fehler }
+      properties:
+        type:
+          type: string
+          format: uri
+          examples: ['https://api.winestro.cloud/problems/order-locked']
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string, x-legacy: { xml: fehler.text } }
+        instance: { type: string }
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          x-legacy: { xml: fehler.id }
+        errors:
+          type: array
+          description: Field-level validation errors.
+          items:
+            type: object
+            properties:
+              pointer: { type: string, description: JSON Pointer to the invalid field, examples: [/billing_address/postal_code] }
+              message: { type: string }
+
+    PageMeta:
+      type: object
+      properties:
+        next_cursor:
+          type: [string, 'null']
+          description: Pass as `cursor` to fetch the next page; `null` on the last page.
+        total_count:
+          type: integer
+          description: Total number of matches (may be omitted for expensive queries).
+          x-legacy: { xml: anzahl }
+
+    Amount:
+      type: string
+      pattern: '^-?\d+(\.\d{1,4})?$'
+      description: Decimal amount as string, `.` as decimal separator.
+      examples: ['12.50']
+
+    Postal:
+      type: object
+      description: Postal address block.
+      properties:
+        company:
+          type: [string, 'null']
+          x-legacy: { xml: adr_firma / firma, web: firma }
+        street:
+          type: [string, 'null']
+          x-legacy: { xml: adr_str / strasse, web: strasse }
+        house_number:
+          type: [string, 'null']
+          x-legacy: { xml: adr_str_nr / hnummer, web: hnummer }
+        address_addition:
+          type: [string, 'null']
+          description: Additional address line (c/o, department, …).
+          x-legacy: { web: a_anrede (Adresszusatz) }
+        postal_code:
+          type: [string, 'null']
+          x-legacy: { xml: adr_plz / plz, web: plz }
+        city:
+          type: [string, 'null']
+          x-legacy: { xml: adr_ort / ort, web: ort }
+        country:
+          type: string
+          description: ISO 3166-1 alpha-2.
+          pattern: '^[A-Z]{2}$'
+          examples: [DE]
+          x-legacy: { xml: adr_land / land, web: land }
+
+    PersonName:
+      type: object
+      properties:
+        salutation:
+          type: [string, 'null']
+          description: Letter salutation text, e.g. "Sehr geehrte Frau".
+          x-legacy: { xml: adr_anrede / anrede, web: anrede }
+        salutation_format:
+          $ref: '#/components/schemas/SalutationFormat'
+        title:
+          type: [string, 'null']
+          examples: [Dr.]
+          x-legacy: { xml: titel, web: titel }
+        first_name:
+          type: [string, 'null']
+          x-legacy: { xml: adr_vorname / name, web: name }
+        last_name:
+          type: [string, 'null']
+          x-legacy: { xml: adr_nachname / nname, web: nname }
+
+    SalutationFormat:
+      type: string
+      description: How the letter salutation is completed.
+      enum: [salutation_first_name, salutation_last_name, salutation_only]
+      x-legacy:
+        xml: adr_anredenart
+        web: siekunde
+        values: { salutation_first_name: 0, salutation_last_name: 1, salutation_only: 2 }
+
+    Consent:
+      type: object
+      properties:
+        granted: { type: boolean }
+        note:
+          type: [string, 'null']
+          description: Source / proof of the consent.
+        updated_at: { type: string, format: date-time, readOnly: true }
+
+    # ----------------------------------------------------------- customers
+    CustomerStatus:
+      type: string
+      enum: [active, archived]
+      description: "`archived` = Karteileiche (dormant record)."
+      x-legacy: { web: Als Karteileiche markieren }
+
+    TaxType:
+      type: string
+      enum: [vat_exempt, private, business, flat_rate]
+      description: VAT treatment of the customer.
+      x-legacy:
+        xml: adr_kunden_mwst
+        web: mitmwst
+        values: { vat_exempt: 0, private: 1, business: 2, flat_rate: 3 }
+
+    Customer:
+      type: object
+      x-legacy: { xml: getKundenGruppe item (adr_*), web: kunden.edit (p=50105) }
+      properties:
+        id:
+          type: integer
+          readOnly: true
+          x-legacy: { xml: adr_id, web: id_kunden }
+        number:
+          type: string
+          description: Customer number (Kundennummer). Assigned automatically if omitted on create.
+          x-legacy: { xml: adr_nr, web: knnr / kundennr }
+        status: { $ref: '#/components/schemas/CustomerStatus' }
+        search_name:
+          type: [string, 'null']
+          x-legacy: { web: suchname }
+        salutation:
+          type: [string, 'null']
+          description: Letter salutation text, e.g. "Sehr geehrte Frau".
+          x-legacy: { xml: adr_anrede, web: anrede }
+        salutation_format: { $ref: '#/components/schemas/SalutationFormat' }
+        address_salutation_below_company:
+          type: boolean
+          description: Print the address salutation below the company name when first and last name are set.
+          x-legacy: { web: a_anrede_unter_firma }
+        title:
+          type: [string, 'null']
+          x-legacy: { web: titel }
+        first_name:
+          type: [string, 'null']
+          x-legacy: { xml: adr_vorname, web: name }
+        last_name:
+          type: [string, 'null']
+          x-legacy: { xml: adr_nachname, web: nname }
+        company:
+          type: [string, 'null']
+          x-legacy: { xml: adr_firma, web: firma }
+        billing_address: { $ref: '#/components/schemas/Postal' }
+        email:
+          type: [string, 'null']
+          format: email
+          x-legacy: { xml: adr_email, web: mail }
+        phone:
+          type: [string, 'null']
+          x-legacy: { xml: adr_festnetz, web: telefon }
+        business_phone:
+          type: [string, 'null']
+          x-legacy: { web: tele_gew }
+        mobile:
+          type: [string, 'null']
+          x-legacy: { xml: adr_mobil, web: handy }
+        fax:
+          type: [string, 'null']
+          x-legacy: { xml: adr_fax, web: fax }
+        website:
+          type: [string, 'null']
+          format: uri
+          x-legacy: { xml: adr_www, web: page }
+        birthday:
+          type: [string, 'null']
+          format: date
+          x-legacy: { xml: geburtstag (newOrder), web: geburtstag_block }
+        language:
+          type: [string, 'null']
+          description: Correspondence language, BCP 47.
+          enum: [de, en, nl, fr, it, da, sv, es, pl, null]
+          x-legacy:
+            web: sprache
+            values: { de: 1, en: 2, nl: 3, fr: 4, it: 5, da: 6, sv: 7, es: 8, pl: 17 }
+        customer_since:
+          type: [string, 'null']
+          format: date
+          x-legacy: { web: kunde_seit }
+        notes:
+          type: object
+          description: |
+            Free-text notes shown on the customer card and in every order.
+            *Assumption: the four legacy note slots map to the four labelled note lines of the customer card — please verify.*
+          properties:
+            special:
+              type: [string, 'null']
+              description: '"Besonderheiten" – main customer note.'
+              x-legacy: { xml: adr_note1, web: notiz }
+            contact_1:
+              type: [string, 'null']
+              description: '"Ansp. 1"'
+              x-legacy: { xml: adr_note2 }
+            contact_2:
+              type: [string, 'null']
+              description: '"Ansp. 2"'
+              x-legacy: { xml: adr_note3 }
+            hot_info:
+              type: [string, 'null']
+              description: '"HotInfo" – highlighted warning.'
+              x-legacy: { xml: adr_note4 }
+        order_warning:
+          type: [string, 'null']
+          description: Warning shown when an order is opened for this customer.
+          x-legacy: { web: warnhinweis_auftrag }
+        color_code:
+          type: [string, 'null']
+          x-legacy: { web: farbcode }
+        interest_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 100
+          x-legacy: { web: regel_interesse }
+        potential_score:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 100
+          x-legacy: { web: regel_potential }
+        statistical_category:
+          type: [string, 'null']
+          enum: [end_customer, gastronomy, food_retail, specialist_retail, export, other_business, null]
+          x-legacy:
+            web: wbo_firma_klasse
+            values: { end_customer: 21, gastronomy: 1, food_retail: 2, specialist_retail: 3, other_business: 4, export: 5 }
+        revenue_target:
+          type: object
+          properties:
+            amount:
+              $ref: '#/components/schemas/Amount'
+              x-legacy: { web: umsatzziel }
+            period_days:
+              type: integer
+              x-legacy: { web: umsatzziel_tage }
+        roles:
+          type: object
+          description: Additional roles of the address record.
+          properties:
+            supplier:
+              type: boolean
+              x-legacy: { web: lieferant }
+            producer:
+              type: boolean
+              x-legacy: { web: produzent }
+            lessor:
+              type: boolean
+              description: Leases vineyards to the winery (Verpächter).
+              x-legacy: { web: verpacht }
+            template:
+              type: boolean
+              description: Record is a template for new customers.
+              x-legacy: { web: vorlage }
+        campaign_id:
+          type: [integer, 'null']
+          x-legacy: { web: id_kampagne }
+        group_ids:
+          type: array
+          description: Customer groups the customer belongs to (replace semantics on PATCH).
+          items: { type: integer }
+          x-legacy: { web: 'KG{id} checkboxes' }
+        identifiers:
+          type: object
+          properties:
+            debtor_number:
+              type: [string, 'null']
+              description: DATEV debtor account.
+              x-legacy: { web: debitornr }
+            creditor_number:
+              type: [string, 'null']
+              x-legacy: { web: kreditornr }
+            supplier_number:
+              type: [string, 'null']
+              description: Supplier / producer / agent number.
+              x-legacy: { web: lieferantennummer }
+            gln:
+              type: [string, 'null']
+              pattern: '^\d{13}$'
+              x-legacy: { web: gln }
+            routing_id:
+              type: [string, 'null']
+              description: Leitweg-ID for XRechnung e-invoices to public authorities.
+              x-legacy: { web: leitwegid }
+        tax:
+          type: object
+          properties:
+            type: { $ref: '#/components/schemas/TaxType' }
+            vat_id:
+              type: [string, 'null']
+              x-legacy: { web: kunden_ust_id }
+            excise_number:
+              type: [string, 'null']
+              x-legacy: { web: verbrauchssteuernummer }
+            excise_warehouse_number:
+              type: [string, 'null']
+              x-legacy: { web: verbrauchssteuerlagernummer }
+            eori:
+              type: [string, 'null']
+              x-legacy: { web: eori }
+            sparkling_wine_tax_exempt:
+              type: boolean
+              x-legacy: { web: sektsteuer_befreit }
+            spirits_tax_exempt:
+              type: boolean
+              x-legacy: { web: branntweinsteuer_befreit }
+        sales:
+          type: object
+          description: Defaults applied to new orders of this customer.
+          properties:
+            price_list_id:
+              type: integer
+              x-legacy: { xml: adr_id_preiskategorie, web: id_preiskategorie }
+            secondary_price_list_ids:
+              type: array
+              maxItems: 2
+              items: { type: integer }
+              x-legacy: { web: id_preiskategorie_2 / id_preiskategorie_3 }
+            payment_method_id:
+              type: [integer, 'null']
+              x-legacy: { xml: adr_id_zahlungsart, web: zahlungsart }
+            discount_percent:
+              type: [string, 'null']
+              x-legacy: { xml: adr_rabatt, web: rabatt }
+            discount_reason:
+              type: [string, 'null']
+              x-legacy: { web: kunden_rabattgrund }
+            volume_discount_id:
+              type: [integer, 'null']
+              x-legacy: { web: preisstaffel_id }
+            payment_terms:
+              type: object
+              description: Leave empty to use the system defaults.
+              properties:
+                due_days:
+                  type: [integer, 'null']
+                  x-legacy: { web: zahlziel1 }
+                cash_discount_percent:
+                  type: [string, 'null']
+                  x-legacy: { web: skonto }
+                cash_discount_days:
+                  type: [integer, 'null']
+                  x-legacy: { web: skontozahlziel }
+            email_invoices:
+              type: boolean
+              description: Automatically e-mail invoices.
+              x-legacy: { web: auto_re_mail }
+            blocking_behavior:
+              type: string
+              enum: [system_default, until_invoice_paid, never]
+              description: When the customer is blocked for new deliveries.
+              x-legacy:
+                web: sperrverhalten
+                values: { system_default: 0, until_invoice_paid: 1, never: -1 }
+            delivery_blocked:
+              type: boolean
+              x-legacy: { web: liefersperre }
+        delivery:
+          type: object
+          description: Default delivery preferences.
+          properties:
+            shipping_method_id:
+              type: [integer, 'null']
+              x-legacy: { web: lieferart_id_kunde }
+            warehouse_id:
+              type: [integer, 'null']
+              x-legacy: { web: id_lager_kunde }
+            preferred_time:
+              type: [string, 'null']
+              x-legacy: { web: lieferzeit }
+            note:
+              type: [string, 'null']
+              description: Delivery note printed on loading lists.
+              x-legacy: { web: lieferhinweis_ladeliste }
+            parcel_note:
+              type: [string, 'null']
+              description: Delivery instruction printed on parcel labels.
+              x-legacy: { web: care_of }
+            notify_before_delivery:
+              type: boolean
+              x-legacy: { web: avisieren }
+            opening_hours:
+              type: [string, 'null']
+              x-legacy: { web: oeffnungszeiten }
+        bank_account:
+          type: object
+          description: SEPA direct debit data. Only returned with scope `customers:read_sensitive`.
+          properties:
+            holder:
+              type: [string, 'null']
+              x-legacy: { xml: ktoInh, web: ktname }
+            iban:
+              type: [string, 'null']
+              x-legacy: { xml: iban, web: iban }
+            bic:
+              type: [string, 'null']
+              x-legacy: { xml: bic, web: bic }
+            bank_name:
+              type: [string, 'null']
+              x-legacy: { web: bname }
+            mandate_reference:
+              type: [string, 'null']
+              x-legacy: { web: mandatref }
+            debit_lead_days:
+              type: [integer, 'null']
+              x-legacy: { web: bankeinzug_tage }
+        consents:
+          type: object
+          description: Marketing channel consents (Werbekanäle).
+          properties:
+            email:
+              $ref: '#/components/schemas/Consent'
+              x-legacy: { xml: adr_newsletter_aktiv, web: newsletter_ok / newsletter_ok_notiz }
+            letter:
+              $ref: '#/components/schemas/Consent'
+              x-legacy: { web: brief_ok / brief_ok_notiz }
+            fax:
+              $ref: '#/components/schemas/Consent'
+              x-legacy: { web: fax_ok / fax_ok_notiz }
+            phone:
+              $ref: '#/components/schemas/Consent'
+              x-legacy: { web: tel_ok / tel_ok_notiz }
+            conversation_notes:
+              $ref: '#/components/schemas/Consent'
+              x-legacy: { web: gespraechnotiz_ok / gespraechnotiz_ok_notiz }
+        first_contact:
+          type: [string, 'null']
+          x-legacy: { web: erstkontakt }
+        data_source:
+          type: [string, 'null']
+          description: Where the customer data originates from (GDPR).
+          x-legacy: { web: datenherkunft }
+        delivery_addresses:
+          type: array
+          readOnly: true
+          description: Embedded with `?include=addresses`.
+          items: { $ref: '#/components/schemas/DeliveryAddress' }
+        contacts:
+          type: array
+          readOnly: true
+          description: Embedded with `?include=contacts`.
+          items: { $ref: '#/components/schemas/Contact' }
+        created_at: { type: string, format: date-time, readOnly: true }
+        updated_at: { type: string, format: date-time, readOnly: true }
+
+    CustomerCreate:
+      allOf:
+        - $ref: '#/components/schemas/Customer'
+        - anyOf:
+            - required: [last_name]
+            - required: [company]
+
+    Contact:
+      type: object
+      description: Contact person of a (business) customer (Ansprechpartner).
+      x-legacy: { web: kunden.info.ansprechpartner.shadow.php }
+      properties:
+        id: { type: integer, readOnly: true }
+        salutation:
+          type: [string, 'null']
+          x-legacy: { web: anrede }
+        salutation_format: { $ref: '#/components/schemas/SalutationFormat' }
+        title:
+          type: [string, 'null']
+          x-legacy: { web: titel }
+        first_name:
+          type: [string, 'null']
+          x-legacy: { web: name }
+        last_name:
+          type: [string, 'null']
+          x-legacy: { web: nname }
+        role:
+          type: [string, 'null']
+          description: Role or note, e.g. "Einkauf".
+          x-legacy: { web: notiz }
+        is_primary:
+          type: boolean
+          x-legacy: { web: hauptkontakt }
+        is_invoice_recipient:
+          type: boolean
+          x-legacy: { web: std_re_empf }
+        birthday:
+          type: [string, 'null']
+          format: date
+          x-legacy: { web: geburtstag }
+        email:
+          type: [string, 'null']
+          format: email
+          x-legacy: { web: email }
+        phone:
+          type: [string, 'null']
+          x-legacy: { web: tele }
+        mobile:
+          type: [string, 'null']
+          x-legacy: { web: handy }
+        fax:
+          type: [string, 'null']
+          x-legacy: { web: fax }
+        newsletter_consent:
+          $ref: '#/components/schemas/Consent'
+          x-legacy: { web: newsletter_ok / newsletter_ok_notiz }
+
+    DeliveryAddress:
+      type: object
+      description: Alternative delivery address (Lieferadresse).
+      x-legacy: { web: kunden.edit.liefer.shadow.php }
+      allOf:
+        - $ref: '#/components/schemas/PersonName'
+        - $ref: '#/components/schemas/Postal'
+      properties:
+        id: { type: integer, readOnly: true }
+        address_salutation_below_company:
+          type: boolean
+          x-legacy: { web: a_anrede_unter_firma }
+        is_default:
+          type: boolean
+          description: Default delivery address for new orders.
+          x-legacy: { web: standard_li }
+        is_parcel_locker:
+          type: boolean
+          description: Address is a DHL Packstation.
+          x-legacy: { web: is_packstation }
+        gln:
+          type: [string, 'null']
+          x-legacy: { web: gln }
+        phone:
+          type: [string, 'null']
+          x-legacy: { web: telefon }
+        mobile:
+          type: [string, 'null']
+          x-legacy: { web: mobil }
+        email:
+          type: [string, 'null']
+          format: email
+          x-legacy: { web: email }
+        preferred_time:
+          type: [string, 'null']
+          x-legacy: { web: lieferzeit }
+        parcel_note:
+          type: [string, 'null']
+          x-legacy: { web: care_of }
+
+    ActivityChannel:
+      type: string
+      enum: [phone, email, in_person, note, letter, other]
+      x-legacy:
+        web: art
+        values: { phone: 0, email: 1, in_person: 2, note: 3, letter: 4, other: 5 }
+
+    Activity:
+      type: object
+      description: Entry of the customer's contact history (Kundenkontakte / Gesprächsnotiz).
+      x-legacy: { web: 'gsp_* (Kundenkontakte)' }
+      required: [channel, text]
+      properties:
+        id: { type: integer, readOnly: true }
+        occurred_at:
+          type: string
+          format: date-time
+          description: Defaults to now.
+          x-legacy: { web: gsp_datum + gsp_uhr }
+        duration_minutes:
+          type: [integer, 'null']
+          x-legacy: { web: gsp_zeit }
+        channel: { $ref: '#/components/schemas/ActivityChannel' }
+        category:
+          type: string
+          enum: [other, acquisition, support, note]
+          default: other
+          x-legacy:
+            web: gsp_konto
+            values: { other: 0, acquisition: 1, support: 2, note: 3 }
+        employee_id:
+          type: [integer, 'null']
+          x-legacy: { web: id_mitarbeiter }
+        contact_id:
+          type: [integer, 'null']
+          description: Contact person involved; `null` = the customer itself.
+          x-legacy: { web: ansprechpartner_id }
+        internal:
+          type: boolean
+          description: Internal note, not related to a customer contact.
+          x-legacy: { web: ansprechpartner_id = -1 }
+        text:
+          type: string
+          x-legacy: { web: gsp_notiz }
+        pinned:
+          type: boolean
+          x-legacy: { web: fixieren }
+        create_follow_up_task:
+          type: boolean
+          writeOnly: true
+          x-legacy: { web: termin_anlegen }
+
+    CustomerGroup:
+      type: object
+      x-legacy: { xml: getAdrGrp item }
+      properties:
+        id:
+          type: integer
+          x-legacy: { xml: grp_nr }
+        name:
+          type: string
+          x-legacy: { xml: grp_name }
+        description:
+          type: [string, 'null']
+          x-legacy: { xml: grp_beschreibung }
+        category_id:
+          type: [integer, 'null']
+          x-legacy: { web: id_kundengruppen_kate }
+        active: { type: boolean }
+
+    # -------------------------------------------------------------- orders
+    OrderStatus:
+      type: string
+      description: Processing status.
+      enum: [open, in_progress, completed]
+      x-legacy:
+        xml: auftrag_status (read) / auftrag_status (setAuftragStatus)
+        web: status
+        values: { open: 'neu / 0 / unbearbeitet', in_progress: 'bearbeitung / 1 / packliste', completed: 'erledigt / 2' }
+
+    PaymentStatus:
+      type: string
+      enum: [unpaid, partially_paid, paid]
+      x-legacy:
+        xml: auftrag_bezahlt
+        values: { unpaid: unbezahlt, paid: bezahlt }
+
+    OrderChannel:
+      type: string
+      description: Where the order originated.
+      enum: [backoffice, pos, webshop, winestro_shop, woocommerce, shopify, import, api]
+      x-legacy:
+        web: auftrags_view (kasse / webshop), WOOID in order note
+
+    OrderType:
+      type: string
+      enum: [sale, commission, reservation, purchase, room_booking]
+      x-legacy:
+        xml: zimmer_auftrag (room_booking)
+        web: auftrags_view
+        values: { sale: verkauf, commission: provision, reservation: reservierung, purchase: lieferant }
+
+    CustomerMatchStatus:
+      type: string
+      description: |
+        * `matched` – order is attached to a verified customer.
+        * `differs` – attached, but the submitted customer data differ from master data ("Web-Kundendaten weichen ab").
+        * `pending` – web shop order not yet assigned to a customer.
+      enum: [matched, differs, pending]
+
+    Withdrawal:
+      type: object
+      description: Right of withdrawal (Widerruf) under EU 2023/2673.
+      properties:
+        withdrawn:
+          type: boolean
+          x-legacy: { xml: auftrag_widerruf_status / auftrag_status (art 1) }
+        within_period:
+          type: boolean
+          readOnly: true
+          description: Whether the withdrawal period (14 days after receipt) is still running.
+          x-legacy: { xml: auftrag_widerruf_in_frist }
+        info:
+          type: [string, 'null']
+          x-legacy: { xml: widerruf_info }
+        ip_address:
+          type: [string, 'null']
+          x-legacy: { xml: widerruf_ip }
+        send_confirmation:
+          type: boolean
+          writeOnly: true
+          default: true
+          x-legacy: { xml: send_widerruf_mail }
+        withdrawn_at: { type: [string, 'null'], format: date-time, readOnly: true }
+
+    OrderTotals:
+      type: object
+      readOnly: true
+      properties:
+        currency: { type: string, default: EUR }
+        net: { $ref: '#/components/schemas/Amount' }
+        gross:
+          $ref: '#/components/schemas/Amount'
+          x-legacy: { xml: auftrag_betrag }
+        taxes:
+          type: array
+          items:
+            type: object
+            properties:
+              rate: { $ref: '#/components/schemas/Amount' }
+              net: { $ref: '#/components/schemas/Amount' }
+              tax: { $ref: '#/components/schemas/Amount' }
+        discount: { $ref: '#/components/schemas/Amount' }
+        shipping: { $ref: '#/components/schemas/Amount' }
+        paid: { $ref: '#/components/schemas/Amount' }
+        outstanding: { $ref: '#/components/schemas/Amount' }
+        bottle_count:
+          type: number
+          x-legacy: { web: Gesamt (Fl) }
+        weight_kg: { type: number }
+
+    Order:
+      type: object
+      x-legacy: { xml: newOrder / getAuftragStatus, web: auftrag (p=50501) }
+      properties:
+        id:
+          type: integer
+          readOnly: true
+          description: Order number (Auftragsnummer).
+          x-legacy: { xml: auftragnummer / nr, web: id_auftrag (Au-Nr) }
+        customer_id:
+          type: [integer, 'null']
+          x-legacy: { web: id_kunden }
+        customer_match:
+          type: object
+          readOnly: true
+          properties:
+            status: { $ref: '#/components/schemas/CustomerMatchStatus' }
+            submitted_customer:
+              $ref: '#/components/schemas/OrderCustomerData'
+              description: Customer data as submitted by the web shop.
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        payment_status:
+          allOf: [{ $ref: '#/components/schemas/PaymentStatus' }]
+          readOnly: true
+        channel:
+          allOf: [{ $ref: '#/components/schemas/OrderChannel' }]
+          readOnly: true
+        type: { $ref: '#/components/schemas/OrderType' }
+        locked:
+          type: boolean
+          description: Locked orders cannot change items or prices (set automatically when an invoice is issued).
+          x-legacy: { web: Auftrag sperren / set_sperre }
+        order_date:
+          type: string
+          format: date
+          x-legacy: { xml: auftrag_datum, web: 'A: (Auftragsdatum)' }
+        delivery_date:
+          type: [string, 'null']
+          format: date
+          x-legacy: { web: 'L: (Lieferdatum)' }
+        invoice:
+          type: [object, 'null']
+          readOnly: true
+          description: Shortcut to the latest valid invoice.
+          properties:
+            document_id: { type: integer }
+            number:
+              type: string
+              x-legacy: { xml: auftrag_rechnungsnummer, web: Re-Nr }
+            date:
+              type: string
+              format: date
+              x-legacy: { web: 'R: (Rechnungsdatum)' }
+            due_date:
+              type: string
+              format: date
+              x-legacy: { web: Fälligkeit }
+        billing_address:
+          allOf:
+            - $ref: '#/components/schemas/PersonName'
+            - $ref: '#/components/schemas/Postal'
+          description: Snapshot of the billing address for this order.
+        shipping_address_id:
+          type: [integer, 'null']
+          description: Delivery address of the customer; `null` = deliver to billing address.
+          x-legacy: { web: id_lieferadresse }
+        shipping_address:
+          readOnly: true
+          allOf:
+            - $ref: '#/components/schemas/PersonName'
+            - $ref: '#/components/schemas/Postal'
+        shipping_method_id:
+          type: [integer, 'null']
+          x-legacy: { xml: id_lieferart, web: lieferart_id }
+        payment_method_id:
+          type: [integer, 'null']
+          x-legacy: { xml: zahlungsart, web: zahlungsart }
+        price_list_id:
+          type: integer
+          x-legacy: { web: id_preiskategorie }
+        warehouse_id:
+          type: [integer, 'null']
+        loading_list_id:
+          type: [integer, 'null']
+          x-legacy: { web: id_ladeliste }
+        note:
+          type: [string, 'null']
+          description: Internal order note.
+          x-legacy: { web: notiz (Notiz zum Auftrag) }
+        customer_reference:
+          type: [string, 'null']
+          maxLength: 255
+          description: Customer's note / reference (printed on documents).
+          x-legacy: { xml: referenz }
+        document_text:
+          type: [string, 'null']
+          description: Footer text printed on documents (payment terms etc.).
+          x-legacy: { web: Text tab }
+        external_reference:
+          type: object
+          description: Identifiers of the originating shop system.
+          properties:
+            id:
+              type: [string, 'null']
+              x-legacy: { xml: woo_id }
+            number:
+              type: [string, 'null']
+              x-legacy: { xml: ref_nummer }
+            payment_transaction_id:
+              type: [string, 'null']
+              x-legacy: { xml: woo_transaktions_code }
+        discount:
+          type: [string, 'null']
+          description: Order-level discount amount (gross).
+          x-legacy: { xml: gesamtrabatt, web: Rabatt }
+        shipping_cost:
+          type: [string, 'null']
+          description: Gross shipping cost; `null` = calculated from shop settings.
+          x-legacy: { xml: versandkosten, web: VersandK. }
+        payment_fee:
+          type: [string, 'null']
+          x-legacy: { xml: gebuehr / zahlung_kosten }
+        voucher:
+          type: [object, 'null']
+          properties:
+            code:
+              type: string
+              x-legacy: { xml: gutscheincode }
+            amount:
+              $ref: '#/components/schemas/Amount'
+              x-legacy: { xml: gutscheinwert }
+        tracking_url:
+          type: [string, 'null']
+          format: uri
+          description: Tracking link shown to the customer (set automatically from shipments).
+          x-legacy: { xml: auftrag_versandlink }
+        withdrawal:
+          allOf: [{ $ref: '#/components/schemas/Withdrawal' }]
+          readOnly: true
+        totals: { $ref: '#/components/schemas/OrderTotals' }
+        items:
+          type: array
+          readOnly: true
+          items: { $ref: '#/components/schemas/OrderItem' }
+          x-legacy: { xml: auftrag_positionen }
+        documents:
+          type: array
+          readOnly: true
+          items: { $ref: '#/components/schemas/Document' }
+        shipments:
+          type: array
+          readOnly: true
+          items: { $ref: '#/components/schemas/Shipment' }
+        created_at: { type: string, format: date-time, readOnly: true }
+        updated_at: { type: string, format: date-time, readOnly: true }
+
+    OrderCustomerData:
+      type: object
+      description: Customer data submitted with an order (legacy newOrder fields).
+      allOf:
+        - $ref: '#/components/schemas/PersonName'
+        - $ref: '#/components/schemas/Postal'
+      properties:
+        email:
+          type: [string, 'null']
+          format: email
+          x-legacy: { xml: email }
+        phone:
+          type: [string, 'null']
+          x-legacy: { xml: telefon }
+        birthday:
+          type: [string, 'null']
+          format: date
+          x-legacy: { xml: geburtstag }
+        shipping_address:
+          description: Only if different from the billing address.
+          allOf:
+            - $ref: '#/components/schemas/PersonName'
+            - $ref: '#/components/schemas/Postal'
+          x-legacy: { xml: 'l_firma, l_vorname, l_nachname, l_strasse, l_hnummer, l_land, l_plz, l_ort' }
+        bank_account:
+          type: object
+          properties:
+            holder: { type: string, x-legacy: { xml: ktoInh } }
+            iban: { type: string, x-legacy: { xml: iban } }
+            bic: { type: string, x-legacy: { xml: bic } }
+
+    OrderCreate:
+      type: object
+      required: [items]
+      properties:
+        customer_id:
+          type: integer
+          description: Existing customer. Mutually exclusive with `customer`.
+        customer:
+          $ref: '#/components/schemas/OrderCustomerData'
+        customer_match:
+          type: object
+          description: How to resolve `customer` to a CRM customer.
+          properties:
+            strategy:
+              type: string
+              enum: [none, email, customer_number]
+              default: email
+            create_if_missing:
+              type: boolean
+              default: false
+              description: "`false` keeps the legacy behaviour (order stays `pending` for manual matching)."
+        type:
+          $ref: '#/components/schemas/OrderType'
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        channel:
+          $ref: '#/components/schemas/OrderChannel'
+        order_date: { type: string, format: date }
+        shipping_address_id: { type: integer }
+        shipping_method_id:
+          type: integer
+          x-legacy: { xml: id_lieferart }
+        payment_method_id:
+          type: integer
+          x-legacy: { xml: zahlungsart }
+        price_list_id: { type: integer }
+        note: { type: string }
+        customer_reference:
+          type: string
+          maxLength: 255
+          x-legacy: { xml: referenz }
+        external_reference:
+          type: object
+          properties:
+            id: { type: string, x-legacy: { xml: woo_id } }
+            number: { type: string, x-legacy: { xml: ref_nummer } }
+            payment_transaction_id: { type: string, x-legacy: { xml: woo_transaktions_code } }
+        discount:
+          $ref: '#/components/schemas/Amount'
+          x-legacy: { xml: gesamtrabatt }
+        shipping_cost:
+          $ref: '#/components/schemas/Amount'
+          x-legacy: { xml: versandkosten }
+        payment_fee:
+          $ref: '#/components/schemas/Amount'
+          x-legacy: { xml: gebuehr / zahlung_kosten }
+        voucher:
+          type: object
+          properties:
+            code: { type: string, x-legacy: { xml: gutscheincode } }
+            amount: { $ref: '#/components/schemas/Amount' }
+        payments:
+          type: array
+          description: Payments already captured by the shop (e.g. PayPal) — marks the order as paid.
+          items: { $ref: '#/components/schemas/Payment' }
+        send_confirmation_email:
+          type: boolean
+          default: true
+          x-legacy: { xml: keine_mail (inverted) }
+        newsletter_double_opt_in:
+          type: boolean
+          default: false
+          x-legacy: { xml: sendDoi }
+        items:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/OrderItem' }
+          x-legacy: { xml: 'positionen + wein_anzahl[x], wein_id[x], …' }
+
+    OrderItem:
+      type: object
+      description: Line item (Auftragsposition).
+      x-legacy: { xml: 'auftrag_positionen item / newOrder position [x]', web: id_auftrag_zuord }
+      properties:
+        id:
+          type: integer
+          readOnly: true
+          x-legacy: { web: id_auftrag_zuord }
+        position:
+          type: integer
+          description: Sort position (1-based).
+          x-legacy: { xml: artikel_rang, web: Positionsnummer / rang }
+        type:
+          type: string
+          enum: [product, custom, room_booking]
+          default: product
+          description: "`custom` = free-text item without product (Sonderposten)."
+          x-legacy:
+            xml: wein_id = -2 / artikel_nr contains "SP" / zimmer_auftrag
+            values: { custom: '-2 / SP' }
+        product_id:
+          type: [integer, 'null']
+          x-legacy: { web: id_weine }
+        sku:
+          type: [string, 'null']
+          description: Alternative to `product_id` on create.
+          x-legacy: { xml: 'wein_id[x] / artikel_nr' }
+        name:
+          type: string
+          description: Required for `custom` items; defaults to the product name.
+          x-legacy: { xml: 'artikel_sonderposten[x] / artikel_name' }
+        description: { type: [string, 'null'] }
+        quantity:
+          type: number
+          x-legacy: { xml: 'wein_anzahl[x] / artikel_anzahl', web: Anz }
+        unit_price:
+          $ref: '#/components/schemas/Amount'
+          description: Gross unit price. Defaults to the price of the order's price list.
+          x-legacy: { xml: 'artikel_sonderpreis[x]', web: Brutto }
+        tax_rate:
+          $ref: '#/components/schemas/Amount'
+          description: VAT rate in %. Only settable for `custom` items.
+          x-legacy: { xml: 'artikel_steuersatz[x]', web: inkl. Mwst. }
+        discount_percent:
+          $ref: '#/components/schemas/Amount'
+        total:
+          allOf: [{ $ref: '#/components/schemas/Amount' }]
+          readOnly: true
+          x-legacy: { web: brutto Position }
+        room_booking:
+          type: [object, 'null']
+          properties:
+            check_in:
+              type: string
+              format: date
+              x-legacy: { xml: 'zimmer_start[x]' }
+            check_out:
+              type: string
+              format: date
+              x-legacy: { xml: 'zimmer_ende[x]' }
+            guests:
+              type: integer
+              minimum: 1
+              x-legacy: { xml: 'zimmer_personen[x]' }
+            status:
+              type: string
+              enum: [inquiry, reserved, booked, checked_in, checked_out, cancelled]
+              x-legacy:
+                xml: zimmer_status / buchung_status
+                values: { inquiry: 0, reserved: 1, booked: 2, checked_in: 3, checked_out: 4, cancelled: 5 }
+
+    # ------------------------------------------------------------ payments
+    Payment:
+      type: object
+      description: Incoming payment (Zahlungseingang).
+      x-legacy: { web: auftrag.zahlung.shadow.php }
+      required: [amount]
+      properties:
+        id: { type: integer, readOnly: true }
+        amount:
+          $ref: '#/components/schemas/Amount'
+          x-legacy: { web: bezahlt_betrag }
+        payment_date:
+          type: string
+          format: date
+          description: Defaults to today.
+          x-legacy: { web: bezahlt_datum }
+        payment_method_id:
+          type: [integer, 'null']
+        note:
+          type: [string, 'null']
+          x-legacy: { web: bezahlt_notiz }
+        transaction_id:
+          type: [string, 'null']
+          x-legacy: { xml: woo_transaktions_code }
+        cash_deposit:
+          type: boolean
+          x-legacy: { web: bareinlage }
+        created_at: { type: string, format: date-time, readOnly: true }
+
+    # ----------------------------------------------------------- documents
+    DocumentType:
+      type: string
+      enum: [quote, order_confirmation, delivery_note, invoice, cancellation, credit_note, dunning_1, dunning_2, dunning_3]
+      x-legacy:
+        web: belegstatus / Druck-Kürzel
+        values: { quote: '5 / AN', order_confirmation: '1 / AB', delivery_note: '2 / LI', invoice: '3 / RE', cancellation: '-3 / ST', credit_note: '4 / GU', dunning_1: M1, dunning_2: M2, dunning_3: M3 }
+
+    Document:
+      type: object
+      description: Issued business document (Beleg). Immutable once issued.
+      x-legacy: { web: id_beleg }
+      properties:
+        id:
+          type: integer
+          readOnly: true
+          x-legacy: { web: id_beleg }
+        type: { $ref: '#/components/schemas/DocumentType' }
+        number:
+          type: string
+          readOnly: true
+          x-legacy: { xml: auftrag_rechnungsnummer (invoice), web: Re-Nr / Belegnummer }
+        order_id: { type: integer, readOnly: true }
+        customer_id: { type: integer, readOnly: true }
+        date:
+          type: string
+          format: date
+        due_date:
+          type: [string, 'null']
+          format: date
+          readOnly: true
+        currency: { type: string, default: EUR, readOnly: true }
+        total_gross:
+          allOf: [{ $ref: '#/components/schemas/Amount' }]
+          readOnly: true
+        total_net:
+          allOf: [{ $ref: '#/components/schemas/Amount' }]
+          readOnly: true
+        cancels_document_id:
+          type: [integer, 'null']
+          readOnly: true
+          description: For `cancellation` documents.
+        e_invoice_format:
+          type: [string, 'null']
+          enum: [zugferd, xrechnung, null]
+          readOnly: true
+        pdf_url:
+          type: string
+          format: uri
+          readOnly: true
+          description: '`/documents/{id}/pdf`'
+        sent_at:
+          type: [string, 'null']
+          format: date-time
+          readOnly: true
+        sign_url:
+          type: [string, 'null']
+          format: uri
+          readOnly: true
+          description: Link for the customer to view/sign the document online.
+          x-legacy: { web: interface/signer.php }
+        created_at: { type: string, format: date-time, readOnly: true }
+
+    DocumentCreate:
+      type: object
+      required: [type]
+      properties:
+        type: { $ref: '#/components/schemas/DocumentType' }
+        date:
+          type: string
+          format: date
+          description: Document date, defaults to today.
+        item_ids:
+          type: array
+          description: Partial delivery note / credit note — defaults to all items.
+          items: { type: integer }
+        credit_amount:
+          $ref: '#/components/schemas/Amount'
+          description: For `credit_note` without items.
+        text:
+          type: string
+          description: Overrides the order's `document_text` for this document.
+        send_email:
+          $ref: '#/components/schemas/DocumentEmail'
+
+    DocumentEmail:
+      type: object
+      properties:
+        to:
+          type: array
+          description: Defaults to the invoice recipient contact or the customer e-mail.
+          items: { type: string, format: email }
+        cc:
+          type: array
+          items: { type: string, format: email }
+        subject: { type: string }
+        body: { type: string }
+        template_id:
+          type: integer
+          description: Mail template (Mail-Automat).
+
+    # ----------------------------------------------------------- shipments
+    Carrier:
+      type: string
+      enum: [dhl, dpd, ups, gls, hermes, other]
+      x-legacy: { web: shipment_carrier / paketmarken_carrier }
+
+    ShipmentStatus:
+      type: string
+      enum: [label_created, picked_up, in_transit, out_for_delivery, delivered, notification, exception, not_delivered, cancelled]
+      x-legacy:
+        web: paketmarken_status
+        values: { label_created: Label erstellt, picked_up: abgeholt, in_transit: Transit, out_for_delivery: in Zustellung, notification: Benachrichtigung, exception: Ausnahme, not_delivered: nicht zugestellt }
+
+    Package:
+      type: object
+      properties:
+        length_cm:
+          type: number
+          x-legacy: { web: 'shipment_packages_attributes_{n}_length' }
+        width_cm:
+          type: number
+          x-legacy: { web: 'shipment_packages_attributes_{n}_width' }
+        height_cm:
+          type: number
+          x-legacy: { web: 'shipment_packages_attributes_{n}_height' }
+        weight_kg:
+          type: number
+          x-legacy: { web: 'shipment_packages_attributes_{n}_weight' }
+        template_id:
+          type: [string, 'null']
+          description: Predefined package (e.g. "6 bottles / 10 kg") instead of dimensions.
+          x-legacy: { web: paketvorlage }
+
+    Shipment:
+      type: object
+      description: Parcel shipment with label and tracking (Paketmarke).
+      x-legacy: { web: auftrag.dokumente.paketmarken.php / Paketliste p=50634 }
+      properties:
+        id: { type: integer, readOnly: true }
+        order_id: { type: integer, readOnly: true }
+        provider:
+          type: string
+          enum: [shiparound, external]
+          readOnly: true
+        carrier: { $ref: '#/components/schemas/Carrier' }
+        service:
+          type: string
+          enum: [standard, express, express_saver, express_early, express_noon, expedited, returns]
+          x-legacy:
+            web: shipment_service
+            values: { standard: standard, express_saver: one_day, express_early: one_day_early, returns: returns, expedited: ups_expedited, express_noon: ups_express_1200 }
+        package_type:
+          type: string
+          enum: [parcel]
+          default: parcel
+          x-legacy: { web: shipment_package_type }
+        recipient_address_id:
+          type: [integer, 'null']
+          description: Delivery address; `null` = order's shipping address.
+          x-legacy: { web: id_lieferadresse_etikette }
+        recipient:
+          readOnly: true
+          allOf:
+            - $ref: '#/components/schemas/PersonName'
+            - $ref: '#/components/schemas/Postal'
+        phone:
+          type: [string, 'null']
+          x-legacy: { web: phone }
+        notification_email:
+          type: [string, 'null']
+          format: email
+          x-legacy: { web: notification_email }
+        description:
+          type: [string, 'null']
+          description: Content description (required for non-EU).
+          x-legacy: { web: description }
+        additional_services:
+          type: array
+          items:
+            type: string
+            enum: [age_check_16, age_check_18]
+          x-legacy:
+            web: additional_services
+            values: { age_check_16: agecheck_16, age_check_18: agecheck_18 }
+        packages:
+          type: array
+          items: { $ref: '#/components/schemas/Package' }
+          x-legacy: { web: anz_paketmarken }
+        tracking_number:
+          type: [string, 'null']
+          x-legacy: { web: Tracking Nr }
+        tracking_url:
+          type: [string, 'null']
+          format: uri
+          readOnly: true
+          x-legacy: { xml: auftrag_versandlink }
+        status:
+          allOf: [{ $ref: '#/components/schemas/ShipmentStatus' }]
+          readOnly: true
+        cost:
+          allOf: [{ $ref: '#/components/schemas/Amount' }]
+          readOnly: true
+        label_url:
+          type: [string, 'null']
+          format: uri
+          readOnly: true
+        cancellable_until:
+          type: [string, 'null']
+          format: date-time
+          readOnly: true
+        created_at: { type: string, format: date-time, readOnly: true }
+        updated_at: { type: string, format: date-time, readOnly: true }
+
+    ShipmentCreate:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/Shipment'
+      required: [carrier]
+      properties:
+        provider:
+          type: string
+          enum: [shiparound, external]
+          default: shiparound
+        confirm_purchase:
+          type: boolean
+          description: Required (`true`) for `shiparound` — the label purchase is binding.
+          x-legacy: { web: 'Checkbox "Ich nehme zur Kenntnis, dass der Kauf verbindlich ist …"' }
+        confirm_customs_data:
+          type: boolean
+          description: Required for non-EU destinations.
+          x-legacy: { web: non_eu_check }
+        notify_customer:
+          type: boolean
+          default: true
+          description: Send the tracking e-mail to the customer.
+
+    # ------------------------------------------------------------ products
+    ProductImage:
+      type: object
+      properties:
+        url:
+          type: string
+          format: uri
+          x-legacy: { xml: 'artikel_bild / artikel_bild_2..4' }
+        large_url:
+          type: [string, 'null']
+          format: uri
+          x-legacy: { xml: 'artikel_bild_big / artikel_bild_big_2..4' }
+        position: { type: integer }
+
+    NamedImage:
+      type: object
+      properties:
+        name: { type: string }
+        image_url: { type: [string, 'null'], format: uri }
+
+    Product:
+      type: object
+      description: Article / wine (Artikel / Wein).
+      x-legacy: { xml: getArtikel item (artikel_*) / addWein, web: artikel.edit (p=50203) }
+      properties:
+        id:
+          type: integer
+          readOnly: true
+          x-legacy: { xml: id_weine, web: id_weine }
+        sku:
+          type: string
+          description: Article number. Unique, case-sensitive, no spaces; `+` separates fill variants (e.g. `6+2025`).
+          x-legacy: { xml: artikel_nr / artikelnr, web: weinnr }
+        name:
+          type: string
+          description: Document line 1.
+          x-legacy: { xml: artikel_name / artikelname, web: artikelname }
+        description:
+          type: [string, 'null']
+          description: Document line 2 (plain text).
+          x-legacy: { xml: artikel_beschreibung / artikelbeschreibung, web: artikelbeschreibung }
+        shop_description_html:
+          type: [string, 'null']
+          x-legacy: { xml: artikel_shopnotiz / shopnotiz, web: shopnotiz }
+        internal_name:
+          type: [string, 'null']
+          x-legacy: { xml: artikel_name_intern, web: artikelname_intern }
+        internal_note:
+          type: [string, 'null']
+          x-legacy: { web: notiz }
+        active:
+          type: boolean
+          description: Listed for sale.
+        sold_out_until:
+          type: [string, 'null']
+          format: date
+          description: Shown as sold out until this date.
+          x-legacy: { xml: artikel_ausgetrunken, web: vergriffen_markiert_datum }
+        category_id:
+          type: [integer, 'null']
+          description: Product category (Artikelgruppe).
+          x-legacy: { xml: artikel_typ_id, web: typ }
+        category_name:
+          type: [string, 'null']
+          readOnly: true
+          x-legacy: { xml: artikel_typ }
+        sales_category:
+          type: [string, 'null']
+          description: e.g. Sekt, Crémant, Blanc de Noir.
+          x-legacy: { xml: artikel_kategorie, web: verkauf_kategorie }
+        merchandise_group_ids:
+          type: array
+          items: { type: integer }
+          x-legacy: { xml: artikel_warengruppen, web: 'WG{id} checkboxes' }
+        predecessor_product_id:
+          type: [integer, 'null']
+          description: Previous vintage.
+          x-legacy: { web: vorgaenger }
+        is_bundle:
+          type: boolean
+          x-legacy: { web: sortiment }
+        bundle_items:
+          type: array
+          items:
+            type: object
+            properties:
+              product_id: { type: integer, x-legacy: { xml: artikel_sort_item_id } }
+              sku: { type: string, x-legacy: { xml: artikel_sort_item_weinnr } }
+              name: { type: string, readOnly: true, x-legacy: { xml: artikel_sort_item_name } }
+              quantity: { type: number, x-legacy: { xml: artikel_sort_item_anzahl } }
+          x-legacy: { xml: artikel_sort_items / artikel_sort_anzahl }
+        ticket:
+          type: [object, 'null']
+          description: Event ticket settings.
+          properties:
+            enabled:
+              type: boolean
+              x-legacy: { xml: artikel_isticket, web: isticket }
+            capacity:
+              type: integer
+              x-legacy: { xml: artikel_ticketcount, web: ticketcount }
+            sold:
+              type: integer
+              readOnly: true
+              x-legacy: { xml: artikel_ticketsold }
+        wine:
+          type: object
+          properties:
+            vintage:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_jahrgang / jahrgang, web: jahrgang }
+            vineyard:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_lage / lage, web: lage }
+            grape_variety:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_sorte / sorte, web: sorte }
+            quality_level:
+              type: [string, 'null']
+              examples: [Qualitätswein, Spätlese]
+              x-legacy: { xml: artikel_qualitaet / lese, web: lese }
+            taste:
+              type: [string, 'null']
+              examples: [trocken]
+              x-legacy: { xml: artikel_geschmack / geschmack, web: geschmack }
+            color:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_farbe, web: farbe }
+            official_test_number:
+              type: [string, 'null']
+              description: Lot / AP number (Amtliche Prüfnummer).
+              x-legacy: { xml: artikel_apnr / apnr, web: apnr }
+            cellar_number:
+              type: [string, 'null']
+              x-legacy: { web: kellernr }
+            aging:
+              type: [string, 'null']
+              description: Vinification / aging (Ausbau).
+              x-legacy: { xml: artikel_ausbau / ausbau, web: ausbau }
+            soil:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_boden / boden, web: boden }
+            serving_temperature:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_trinktemperatur / trinktemperatur, web: trinktemperatur }
+            storage_temperature:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_lagertemperatur / lagertemperatur, web: lagertemperatur }
+            aging_potential:
+              type: [string, 'null']
+              description: Storage potential in years (Lagerfähigkeit).
+              x-legacy: { xml: artikel_lagerfaehigkeit / lagerfaehigkeit, web: lagerfaehigkeit }
+            drinking_window:
+              type: [string, 'null']
+              x-legacy: { xml: trinkreife, web: trinkreife }
+            aromas:
+              type: array
+              items: { $ref: '#/components/schemas/NamedImage' }
+              x-legacy: { xml: artikel_nuancen_items }
+            food_pairings:
+              type: array
+              items: { type: string }
+              x-legacy: { xml: artikel_speisen_items }
+            awards:
+              type: array
+              items: { $ref: '#/components/schemas/NamedImage' }
+              x-legacy: { xml: artikel_auszeichnungen_items }
+        origin:
+          type: object
+          properties:
+            country:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_land, web: land }
+            region:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_region, web: region }
+            appellation:
+              type: [string, 'null']
+              description: Wine-growing region (Anbaugebiet).
+              x-legacy: { xml: artikel_anbaugebiet / anbaugebiet, web: anbaugebiet }
+        producer:
+          type: object
+          description: Own production if `id` is null.
+          properties:
+            id:
+              type: [integer, 'null']
+              x-legacy: { xml: artikel_erzeuger, web: erzeuger }
+            name:
+              type: [string, 'null']
+              readOnly: true
+              x-legacy: { xml: artikel_erzeuger_name }
+            number:
+              type: [string, 'null']
+              readOnly: true
+              x-legacy: { xml: artikel_erzeuger_nummer }
+            address:
+              type: [string, 'null']
+              readOnly: true
+              x-legacy: { xml: artikel_erzeuger_text / artikel_erzeuger_adresse }
+            bottler_statement:
+              type: [string, 'null']
+              description: Bottler statement; empty = Erzeugerabfüllung.
+              x-legacy: { web: erzeuger_shop }
+            own_production_share_percent:
+              type: [string, 'null']
+              x-legacy: { web: anteil_selbsterzeugnis }
+        purchasing:
+          type: object
+          properties:
+            supplier_id:
+              type: [integer, 'null']
+              x-legacy: { web: lieferant }
+            net_purchase_price:
+              type: [string, 'null']
+              x-legacy: { web: zukauf_preis }
+            supplier_order_number:
+              type: [string, 'null']
+              x-legacy: { web: bestellnummer }
+            production_cost:
+              type: [string, 'null']
+              x-legacy: { web: produktionskosten }
+        packaging:
+          type: object
+          properties:
+            unit:
+              type: string
+              enum: [bottle, piece, crate, carton, pallet, bag]
+              x-legacy:
+                xml: artikel_verpackung / artikel_verpackung_bezeichnung
+                web: verpackung
+                values: { bottle: 1, piece: 2, crate: 3, carton: 4, pallet: 5, bag: 6 }
+            units_per_case:
+              type: [integer, 'null']
+              x-legacy: { xml: artikel_verpackung_inhalt / std_packung, web: std_packung }
+            bottles_per_unit:
+              type: integer
+              description: Bottles counted for shipping (e.g. 6 for a 6-bottle bundle).
+              x-legacy: { xml: artikel_versandzahl }
+            count_bottles_on_documents:
+              type: boolean
+              x-legacy: { xml: artikel_flaschen_berechnung, web: flaschen_berechnung }
+            volume_l:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_liter / liter, web: liter }
+            weight_kg:
+              type: [string, 'null']
+              description: Gross weight.
+              x-legacy: { xml: artikel_gewicht / gewicht, web: gewicht }
+            fill_weight_g:
+              type: [integer, 'null']
+              x-legacy: { xml: artikel_fuellgewicht / fuellgewicht, web: fuellgewicht }
+            ean:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_ean13 / ean13, web: ean13 }
+            case_ean:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_ean13_kiste / ean13_kiste, web: ean13_kiste }
+            ean14:
+              type: [string, 'null']
+              x-legacy: { web: ean14 }
+        analysis:
+          type: object
+          description: Laboratory analysis.
+          properties:
+            alcohol_percent:
+              type: [string, 'null']
+              description: Declared alcohol, % vol.
+              x-legacy: { xml: artikel_alkohol / alkohol, web: alkohol }
+            alcohol_measured_percent:
+              type: [string, 'null']
+              x-legacy: { web: alkohol_gemessen }
+            actual_alcohol_g_l:
+              type: [string, 'null']
+              x-legacy: { web: vor_alkohol }
+            total_alcohol_percent:
+              type: [string, 'null']
+              x-legacy: { web: ges_alkohol_proz }
+            total_alcohol_g_l:
+              type: [string, 'null']
+              x-legacy: { web: ges_alkohol }
+            residual_sugar_g_l:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_zucker / zucker, web: zucker }
+            acidity_g_l:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_saeure / saeure, web: saeure }
+            sugar_free_extract_g_l:
+              type: [string, 'null']
+              x-legacy: { xml: extrakt, web: extrakt }
+            total_extract_g_l:
+              type: [string, 'null']
+              x-legacy: { web: extrakt_gesamt }
+            relative_density:
+              type: [string, 'null']
+              x-legacy: { xml: rel_dichte, web: rel_dichte }
+            free_sulfur_dioxide_mg_l:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_frei_schwefelsaeure, web: frei_schwefels }
+            total_sulfur_dioxide_mg_l:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_gesamt_schwefelsaeure, web: ges_schwefels }
+            histamine_mg_l:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_histamin, web: histamin }
+            glycerol_g_l:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_glycerin, web: glycerin }
+        nutrition:
+          type: object
+          description: Nutrition declaration per 100 ml.
+          properties:
+            energy_kcal:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_brennwert / brennwert, web: brennwert }
+            energy_kj:
+              type: [string, 'null']
+              x-legacy: { web: brennwert_joule }
+            fat_g:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_fett / fett, web: fett }
+            saturated_fat_g:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_fetts / fetts, web: fetts }
+            carbohydrates_g:
+              type: [string, 'null']
+              description: Legacy value is g/l — converted.
+              x-legacy: { xml: artikel_kohlenhydrate / kohlenhydrate, web: kohlenhydrate }
+            sugar_g:
+              type: [string, 'null']
+              description: Derived from `analysis.residual_sugar_g_l`.
+              readOnly: true
+            fiber_g:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_ballast / ballast, web: ballast }
+            protein_g:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_eiweiss / Eiwess, web: eiweiss }
+            salt_g:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_salz / salz, web: salz }
+            vitamins:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_vitamine, web: vitamine }
+        labeling:
+          type: object
+          description: Mandatory labelling / e-label.
+          properties:
+            ingredients:
+              type: array
+              items: { type: string }
+              x-legacy: { xml: artikel_zutaten / zutaten, web: zutaten }
+            allergens:
+              type: array
+              items: { type: string }
+              x-legacy: { xml: allergene, web: allergene }
+            contains_sulfites:
+              type: boolean
+              x-legacy: { xml: artikel_sulfite / sulfite }
+            best_before:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_mhd / mhd, web: mhd }
+            label_text:
+              type: [string, 'null']
+              x-legacy: { xml: artikel_labeltext / labeltext, web: labeltext }
+            ingredients_note:
+              type: [string, 'null']
+              x-legacy: { web: vermerk_elabel }
+            disposal_note:
+              type: [string, 'null']
+              x-legacy: { web: abfallhinweis }
+            elabel_url:
+              type: [string, 'null']
+              format: uri
+              readOnly: true
+              x-legacy: { xml: artikel_labellink }
+            external_elabel_url:
+              type: [string, 'null']
+              format: uri
+              x-legacy: { xml: artikel_elabel_extern }
+        media:
+          type: object
+          properties:
+            images:
+              type: array
+              items: { $ref: '#/components/schemas/ProductImage' }
+            video_url:
+              type: [string, 'null']
+              format: uri
+              x-legacy: { xml: artikel_videolink, web: videolink }
+            expertise_url:
+              type: [string, 'null']
+              format: uri
+              x-legacy: { xml: artikel_expertise }
+            shop_url:
+              type: [string, 'null']
+              format: uri
+              x-legacy: { web: shop_url }
+        pricing:
+          type: object
+          description: Price in the price list of the API key's shop (`prices` for all lists).
+          properties:
+            price:
+              allOf: [{ $ref: '#/components/schemas/Amount' }]
+              readOnly: true
+              x-legacy: { xml: artikel_preis / bruttopreis }
+            compare_at_price:
+              type: [string, 'null']
+              readOnly: true
+              x-legacy: { xml: artikel_streichpreis }
+            price_per_liter:
+              type: [string, 'null']
+              readOnly: true
+              x-legacy: { xml: artikel_literpreis }
+            price_per_kg:
+              type: [string, 'null']
+              readOnly: true
+              x-legacy: { xml: artikel_kilopreis }
+            hide_unit_price:
+              type: boolean
+              x-legacy: { xml: artikel_keinliterpreis }
+            vat_rate:
+              $ref: '#/components/schemas/Amount'
+              x-legacy: { xml: artikel_mwst / mwst }
+            vat_rate_payable:
+              $ref: '#/components/schemas/Amount'
+              description: VAT rate payable to the tax office (differs for flat-rate farmers).
+              x-legacy: { xml: mwst_abfuhr }
+            free_shipping:
+              type: boolean
+              x-legacy: { xml: artikel_versandfrei }
+        prices:
+          type: array
+          readOnly: true
+          description: Embedded with `?include=prices`.
+          items: { $ref: '#/components/schemas/ProductPrice' }
+        inventory:
+          type: object
+          properties:
+            track_inventory:
+              type: boolean
+              x-legacy: { web: nichtinventar (inverted) }
+            preferred_warehouse_id:
+              type: [integer, 'null']
+              x-legacy: { web: id_lager_vorzug }
+            low_stock_threshold:
+              type: [number, 'null']
+              x-legacy: { xml: artikel_bestand_warnung_ab }
+            available:
+              type: [number, 'null']
+              readOnly: true
+              description: Free stock across all warehouses (with `include=stock`).
+              x-legacy: { xml: artikel_bestand }
+            available_shop:
+              type: [number, 'null']
+              readOnly: true
+              x-legacy: { xml: artikel_bestand_webshop }
+            available_group:
+              type: [number, 'null']
+              readOnly: true
+              x-legacy: { xml: artikel_bestand_firmenverbund }
+        accounting:
+          type: object
+          description: Revenue accounts (Fibu-Konten); empty = system defaults.
+          properties:
+            revenue_account_domestic: { type: [string, 'null'], x-legacy: { web: fibu_kto_innland } }
+            revenue_account_domestic_flat_rate: { type: [string, 'null'], x-legacy: { web: fibu_kto_pauschal_innland } }
+            revenue_account_domestic_tax_free: { type: [string, 'null'], x-legacy: { web: fibu_kto_de_steuerfrei } }
+            revenue_account_eu: { type: [string, 'null'], x-legacy: { web: fibu_kto_eu } }
+            revenue_account_non_eu: { type: [string, 'null'], x-legacy: { web: fibu_kto_drittland } }
+            revenue_account_foreign_flat_rate: { type: [string, 'null'], x-legacy: { web: fibu_kto_pauschal } }
+            discount_account_domestic: { type: [string, 'null'], x-legacy: { web: fibu_kto_inland_rabatt } }
+            discount_account_domestic_flat_rate: { type: [string, 'null'], x-legacy: { web: fibu_kto_inland_pausch_rabatt } }
+            discount_account_domestic_tax_free: { type: [string, 'null'], x-legacy: { web: fibu_kto_inland_frei_rabatt } }
+            discount_account_eu_tax_free: { type: [string, 'null'], x-legacy: { web: fibu_kto_eu_frei_rabatt } }
+            discount_account_eu_flat_rate: { type: [string, 'null'], x-legacy: { web: fibu_kto_eu_pausch_rabatt } }
+            discount_account_non_eu: { type: [string, 'null'], x-legacy: { web: fibu_kto_drittland_frei_rabatt } }
+        created_at: { type: string, format: date-time, readOnly: true }
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+          x-legacy: { xml: artikel_last_modified }
+
+    ProductCreate:
+      allOf:
+        - $ref: '#/components/schemas/Product'
+        - type: object
+          required: [sku, name]
+          properties:
+            initial_stock:
+              type: number
+              x-legacy: { xml: bestand }
+            prices:
+              type: array
+              description: Initial prices (legacy addWein supports only one price list).
+              items: { $ref: '#/components/schemas/ProductPrice' }
+              x-legacy: { xml: bruttopreis + id_preiskategorie }
+
+    ProductPrice:
+      type: object
+      properties:
+        price_list_id:
+          type: integer
+          x-legacy: { xml: id_preiskategorie }
+        price_list_name: { type: string, readOnly: true }
+        gross_price:
+          $ref: '#/components/schemas/Amount'
+          x-legacy: { xml: artikel_preis / bruttopreis }
+        compare_at_price:
+          type: [string, 'null']
+          description: Previous / strike-through price.
+          x-legacy: { xml: artikel_streichpreis }
+
+    ProductStock:
+      type: object
+      properties:
+        product_id: { type: integer }
+        available:
+          type: number
+          description: Free stock (total minus reservations and blocks).
+          x-legacy: { xml: artikel_bestand }
+        reserved: { type: number }
+        available_group:
+          type: [number, 'null']
+          x-legacy: { xml: artikel_bestand_firmenverbund }
+        warehouses:
+          type: array
+          items:
+            type: object
+            properties:
+              warehouse_id:
+                type: integer
+                x-legacy: { xml: lagernr }
+              on_hand: { type: number }
+              reserved: { type: number }
+              available: { type: number }
+
+    StockMovement:
+      type: object
+      required: [warehouse_id, quantity, reason]
+      properties:
+        warehouse_id: { type: integer }
+        target_warehouse_id:
+          type: [integer, 'null']
+          description: Set for transfers (Umlagerung).
+        quantity:
+          type: number
+          description: Positive = inbound, negative = outbound.
+        reason:
+          type: string
+          enum: [correction, bottling, purchase, breakage, sample, transfer, inventory_count]
+        note: { type: string }
+
+    # -------------------------------------------------------------- catalog
+    ProductCategory:
+      type: object
+      x-legacy: { xml: getArtikelGruppen item }
+      properties:
+        id:
+          type: integer
+          x-legacy: { xml: grp_nr }
+        name:
+          type: string
+          x-legacy: { xml: grp_name }
+        description:
+          type: [string, 'null']
+          x-legacy: { xml: grp_beschreibung }
+
+    MerchandiseGroup:
+      type: object
+      x-legacy: { xml: getWarengruppen item }
+      properties:
+        id:
+          type: integer
+          x-legacy: { xml: warengruppe_nr }
+        name:
+          type: string
+          x-legacy: { xml: warengruppe_name }
+        description:
+          type: [string, 'null']
+          x-legacy: { xml: warengruppe_beschreibung }
+        category:
+          type: [object, 'null']
+          properties:
+            id:
+              type: integer
+              x-legacy: { xml: warengruppe_kategorie_nr }
+            name:
+              type: string
+              x-legacy: { xml: warengruppe_kategorie_name }
+            description:
+              type: [string, 'null']
+              x-legacy: { xml: warengruppe_kategorie_beschreibung }
+
+    PriceList:
+      type: object
+      x-legacy: { web: id_preiskategorie }
+      properties:
+        id: { type: integer }
+        name: { type: string, examples: [ab Hof, Gastro (netto)] }
+        prices_include_vat: { type: boolean }
+        default: { type: boolean }
+
+    Warehouse:
+      type: object
+      x-legacy: { xml: lagernr, web: id_lager }
+      properties:
+        id: { type: integer }
+        name: { type: string, examples: [Hauptlager] }
+        is_shop_warehouse: { type: boolean }
+
+    Voucher:
+      type: object
+      x-legacy: { xml: getGutscheine gutschein }
+      properties:
+        id:
+          type: integer
+          x-legacy: { xml: id_shop_gutschein }
+        code:
+          type: string
+          x-legacy: { xml: code }
+        valid_until:
+          type: [string, 'null']
+          format: date
+          x-legacy: { xml: gueltig_bis }
+        amount:
+          type: [string, 'null']
+          description: Fixed value; mutually exclusive with `percent`.
+          x-legacy: { xml: wert }
+        percent:
+          type: [string, 'null']
+          x-legacy: { xml: prozent }
+        minimum_order_value:
+          type: [string, 'null']
+          x-legacy: { xml: ab_wert }
+        remaining_uses:
+          type: [integer, 'null']
+          x-legacy: { xml: nutzbar }
+
+    # ------------------------------------------------------- reference data
+    PaymentMethod:
+      type: object
+      description: |
+        Legacy IDs (`zahlungsart`) are kept as `id` for compatibility, plus a stable `code`.
+        1 Rechnung, 2 Vorkasse/Bar, 3 Bankeinzug, 4 PayPal, 5 Bar, 6 Vorkasse, 7 EC-Cash,
+        8 Sofortüberweisung, 9 Kreditkarte, 11 Amazon Pay, 12 PayPal-Rechnung, … 31 Stripe, 35 Gutschein, 40 Verrechnung.
+      x-legacy: { xml: zahlungsart / adr_id_zahlungsart, web: zahlungsart }
+      properties:
+        id: { type: integer }
+        code:
+          type: string
+          examples: [invoice, prepayment, direct_debit, paypal, cash, card, stripe, klarna, voucher]
+        name: { type: string }
+        active: { type: boolean }
+
+    ShippingMethod:
+      type: object
+      x-legacy: { xml: lieferarten_items / alle_lieferarten_items, web: lieferart_id }
+      properties:
+        id:
+          type: integer
+          x-legacy: { xml: alle_lieferarten_item_id }
+        name:
+          type: string
+          examples: [Versand DPD, Selbstabholung]
+          x-legacy: { xml: alle_lieferarten_name }
+        carrier:
+          type: [string, 'null']
+        available_in_shop:
+          type: boolean
+          x-legacy: { xml: lieferarten_items }
+
+    Employee:
+      type: object
+      x-legacy: { web: id_mitarbeiter }
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        active: { type: boolean }
+
+    ShopSettings:
+      type: object
+      x-legacy: { xml: getEinstellungen }
+      properties:
+        name:
+          type: string
+          x-legacy: { xml: name }
+        country:
+          type: string
+          x-legacy: { xml: land }
+        enabled_payment_method_ids:
+          type: array
+          items: { type: integer }
+          x-legacy: { xml: 'bar, vorkasse, bankeinzug, nachnahme, rechnung, rechnung_stammkunde, paypal_aktiv, sofort_aktiv, sumup_aktiv' }
+        cash_on_delivery_fee:
+          type: [string, 'null']
+          x-legacy: { xml: nachnahme_betrag }
+        invoice_only_for_returning_customers:
+          type: boolean
+          x-legacy: { xml: rechnung_stammkunde }
+        shipping_method_ids:
+          type: array
+          items: { type: integer }
+          x-legacy: { xml: lieferarten_items }
+        shipping_rates:
+          type: array
+          description: Replaces sechs/zwoelf/…/einundzwanzig and their `_eu`/`_ww` variants.
+          items:
+            type: object
+            properties:
+              zone:
+                type: string
+                enum: [domestic, eu, worldwide]
+              bottles:
+                type: integer
+                examples: [6, 12, 15, 16, 18, 21]
+              price: { $ref: '#/components/schemas/Amount' }
+              free_shipping: { type: boolean, x-legacy: { xml: 'aktiv{n} / aktiv{n}_eu' } }
+          x-legacy: { xml: 'zwoelf, fuenfzehn, sechtzehn, achtzehn, einundzwanzig, *_eu, *_ww' }
+        free_shipping_rule:
+          type: object
+          properties:
+            mode:
+              type: string
+              enum: [order_value, bottle_count, never]
+              x-legacy:
+                xml: versandkosten
+                values: { order_value: 0, bottle_count: 1, never: 2 }
+            threshold_domestic:
+              type: [string, 'null']
+              x-legacy: { xml: freiab }
+            threshold_foreign:
+              type: [string, 'null']
+              x-legacy: { xml: freiab_ausland }
+            foreign_enabled:
+              type: boolean
+              x-legacy: { xml: versandfrei_ausland }
+        eu_shipping_enabled:
+          type: boolean
+          x-legacy: { xml: vk_eu }
+        minimum_order_quantity:
+          type: object
+          properties:
+            domestic: { type: integer, x-legacy: { xml: min_inland } }
+            foreign: { type: integer, x-legacy: { xml: min_ausland } }
+        stock_check:
+          type: string
+          enum: [off, on_checkout, on_checkout_with_warning]
+          x-legacy:
+            xml: bestandsgenau
+            values: { off: 0, on_checkout: 1, on_checkout_with_warning: 2 }
+        double_opt_in_enabled:
+          type: boolean
+          x-legacy: { xml: doi_aktiv }
+        product_category_ids:
+          type: array
+          items: { type: integer }
+          x-legacy: { xml: allegruppen }
+        price_list_id:
+          type: integer
+
+    # -------------------------------------------------------------- webhooks
+    WebhookEvent:
+      type: object
+      description: |
+        Delivered with header `Winestro-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "t.body">`.
+        Retries with exponential backoff for 24 h on non-2xx responses.
+      required: [id, type, created_at, data]
+      properties:
+        id: { type: string, format: uuid }
+        type:
+          type: string
+          enum: [order.created, order.updated, document.created, shipment.updated, customer.updated, product.updated]
+        created_at: { type: string, format: date-time }
+        data:
+          type: object
+          required: [id, object]
+          properties:
+            object:
+              type: string
+              enum: [order, document, shipment, customer, product]
+            id: { type: integer }
+            changed_fields:
+              type: array
+              items: { type: string }
